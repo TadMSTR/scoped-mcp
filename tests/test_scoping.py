@@ -109,11 +109,12 @@ def test_prefix_scope_symlink_ancestor_with_nonexistent_tail(
 def test_prefix_scope_dangling_symlink_ancestor_is_caught(
     tmp_base: Path, agent_ctx: AgentContext
 ) -> None:
-    """M8, the case only the ancestor walk catches (vikunja#1219).
+    """M8 (vikunja#1219). Writing to ``pending/payload.txt`` would create
+    ``outside/not-yet/payload.txt``.
 
-    A dangling link does not exist(), so the first check resolves the agent root and
-    reattaches ``pending/payload.txt`` under it, which passes. Writing there would
-    create ``outside/not-yet/payload.txt``.
+    Only the ancestor walk caught this while the first check reattached a missing
+    tail to its deepest existing ancestor. ``realpath`` follows a dangling link, so
+    the first check now rejects it; the walk is covered directly below.
     """
     agent_root = tmp_base / "agents" / "test-agent-1"
     outside = tmp_base / "outside"
@@ -123,8 +124,47 @@ def test_prefix_scope_dangling_symlink_ancestor_is_caught(
     assert not link.exists()  # dangling
 
     scope = PrefixScope(str(tmp_base))
-    with pytest.raises(ScopeViolation, match="crosses a symlink at"):
+    with pytest.raises(ScopeViolation, match="is outside the agent scope"):
         scope.enforce(str(link / "payload.txt"), agent_ctx)
+
+
+def test_ancestor_walk_catches_dangling_symlink(tmp_base: Path, agent_ctx: AgentContext) -> None:
+    """The defence-in-depth walk still rejects a dangling link on its own."""
+    agent_root = tmp_base / "agents" / "test-agent-1"
+    link = agent_root / "pending"
+    link.symlink_to(tmp_base / "outside" / "not-yet")
+    with pytest.raises(ScopeViolation, match="crosses a symlink at"):
+        PrefixScope._check_ancestor_symlinks(
+            link / "payload.txt", agent_root, "pending/payload.txt", agent_ctx
+        )
+
+
+def test_ancestor_walk_rejects_target_outside_root(tmp_base: Path, agent_ctx: AgentContext) -> None:
+    """A target outside the root raises; it used to return silently (80f5d7bd8533d688)."""
+    agent_root = tmp_base / "agents" / "test-agent-1"
+    with pytest.raises(ScopeViolation, match="is outside the agent scope"):
+        PrefixScope._check_ancestor_symlinks(
+            tmp_base / "agents" / "test-agent-2" / "f", agent_root, "../test-agent-2/f", agent_ctx
+        )
+
+
+@pytest.mark.parametrize(
+    "rel",
+    ["nx/../../test-agent-2/evil.txt", "q2/q3/../../../../../escaped.txt"],
+)
+def test_prefix_scope_missing_dir_dotdot_escape(
+    tmp_base: Path, agent_ctx: AgentContext, rel: str
+) -> None:
+    """``..`` after a missing component is collapsed before the check (80f5d7bd8533d688)."""
+    scope = PrefixScope(str(tmp_base))
+    with pytest.raises(ScopeViolation, match="is outside the agent scope"):
+        scope.enforce(scope.apply(rel, agent_ctx), agent_ctx)
+
+
+def test_resolve_checked_returns_normalised_path(tmp_base: Path, agent_ctx: AgentContext) -> None:
+    scope = PrefixScope(str(tmp_base))
+    got = scope.resolve_checked(scope.apply("missing/../sub/f.txt", agent_ctx), agent_ctx)
+    assert got == tmp_base.resolve() / "agents" / "test-agent-1" / "sub" / "f.txt"
 
 
 # ── NamespaceScope ────────────────────────────────────────────────────────────

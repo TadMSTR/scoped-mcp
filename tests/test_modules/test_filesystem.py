@@ -151,3 +151,83 @@ async def test_symlink_escape_blocked(
 def test_missing_base_path_raises(agent_ctx: AgentContext) -> None:
     with pytest.raises(ValueError, match="base_path"):
         FilesystemModule(agent_ctx=agent_ctx, credentials={}, config={})
+
+
+# ── <missing-dir>/.. escapes (code review 80f5d7bd8533d688) ──────────────────
+# enforce() used to rebuild a non-existent target from its parts without collapsing
+# "..", so "nx/../../<other>" passed the check; write_file's mkdir then created "nx"
+# and the kernel resolved the escape. Each case asserts the violation AND that
+# nothing was created, since the mkdir was what made the escape real.
+
+
+@pytest.fixture
+def nested_base(tmp_path: Path) -> Path:
+    """A base_path one level below tmp_path, so a climb above it is observable."""
+    base = tmp_path / "base"
+    base.mkdir()
+    (base / "agents" / "test-agent-2").mkdir(parents=True)
+    return base
+
+
+@pytest.fixture
+def nested_fs(nested_base: Path, agent_ctx: AgentContext) -> FilesystemModule:
+    return FilesystemModule(
+        agent_ctx=agent_ctx, credentials={}, config={"base_path": str(nested_base)}
+    )
+
+
+def _all_entries(root: Path) -> set[Path]:
+    return set(root.rglob("*"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "path",
+    [
+        "nx/../../test-agent-2/evil.txt",  # into a sibling agent's root
+        "q2/q3/../../../../../escaped.txt",  # above base_path
+        "a/b/c/../../../../../../escaped.txt",  # further above base_path
+    ],
+)
+async def test_write_missing_dir_dotdot_escape_blocked(
+    nested_fs: FilesystemModule, tmp_path: Path, path: str
+) -> None:
+    before = _all_entries(tmp_path)
+    with pytest.raises(ScopeViolation):
+        await nested_fs.write_file(path, "injection")
+    assert _all_entries(tmp_path) == before
+
+
+@pytest.mark.asyncio
+async def test_write_symlink_in_missing_tail_blocked(
+    nested_fs: FilesystemModule, nested_base: Path, tmp_path: Path
+) -> None:
+    """M8 kept: a link to an existing outside dir, followed by a missing directory."""
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (nested_base / "agents" / "test-agent-1" / "link").symlink_to(outside)
+    before = _all_entries(tmp_path)
+    with pytest.raises(ScopeViolation):
+        await nested_fs.write_file("link/newdir/payload.txt", "x")
+    assert _all_entries(tmp_path) == before
+
+
+@pytest.mark.asyncio
+async def test_write_dangling_symlink_blocked(
+    nested_fs: FilesystemModule, nested_base: Path, tmp_path: Path
+) -> None:
+    (nested_base / "agents" / "test-agent-1" / "pending").symlink_to(tmp_path / "not-yet")
+    before = _all_entries(tmp_path)
+    with pytest.raises(ScopeViolation):
+        await nested_fs.write_file("pending/payload.txt", "x")
+    assert _all_entries(tmp_path) == before
+
+
+@pytest.mark.asyncio
+async def test_write_uses_the_checked_path(nested_fs: FilesystemModule, nested_base: Path) -> None:
+    """An in-scope "missing/.." path writes to the normalised target and creates no
+    "missing" directory: the verb acts on the path that was checked, not the raw input."""
+    agent_root = nested_base / "agents" / "test-agent-1"
+    assert await nested_fs.write_file("missing/../ok.txt", "fine") is True
+    assert (agent_root / "ok.txt").read_text() == "fine"
+    assert not (agent_root / "missing").exists()

@@ -59,29 +59,27 @@ class PrefixScope(ScopeStrategy):
     def enforce(self, value: str, agent_ctx: AgentContext) -> None:
         """Raise ScopeViolation if the path escapes the agent's root.
 
-        Resolves symlinks before checking — a symlink pointing outside the root
-        is treated as an escape attempt. For non-existent write targets, see
-        ``_check_ancestor_symlinks`` for the defense-in-depth pass against
-        operator-seeded symlinks (audit finding M8).
+        Callers that go on to touch the filesystem should use ``resolve_checked``
+        and act on the path it returns, not on ``value``.
+        """
+        self.resolve_checked(value, agent_ctx)
+
+    def resolve_checked(self, value: str, agent_ctx: AgentContext) -> Path:
+        """Return the fully resolved path for ``value``, or raise ScopeViolation.
+
+        ``os.path.realpath`` resolves every symlink in the existing prefix, dangling
+        ones included, and collapses each ``..`` after the link before it is
+        resolved, so a non-existent tail cannot hide one. The old walk reattached
+        the tail to the deepest existing ancestor without collapsing ``..``:
+        ``nx/../../<other>`` stayed lexically under the root, passed, and a later
+        ``mkdir`` made the escape real (code review 80f5d7bd8533d688).
+
+        The returned path is the one that was checked. Acting on the raw ``value``
+        instead would let the kernel resolve ``..`` differently once a missing
+        component has been created.
         """
         agent_root = self._agent_root(agent_ctx)
-        target = Path(value)
-
-        # Resolve to absolute path, following symlinks if the path exists.
-        # If the path doesn't exist yet (e.g. a write target), resolve the
-        # closest existing ancestor and reconstruct the full path.
-        if target.exists():
-            resolved = target.resolve()
-        else:
-            # Walk up to the first existing ancestor, resolve it, then reattach.
-            parts = target.parts
-            for i in range(len(parts), 0, -1):
-                ancestor = Path(*parts[:i])
-                if ancestor.exists():
-                    resolved = ancestor.resolve() / Path(*parts[i:])
-                    break
-            else:
-                resolved = Path(os.path.abspath(value))
+        resolved = Path(os.path.realpath(value))
 
         try:
             resolved.relative_to(agent_root)
@@ -91,7 +89,10 @@ class PrefixScope(ScopeStrategy):
                 f"Expected prefix: {agent_root}"
             ) from None
 
+        # Defence in depth (audit finding M8): after realpath this should find
+        # nothing, but it is cheap and it does not depend on realpath's semantics.
         self._check_ancestor_symlinks(Path(os.path.abspath(value)), agent_root, value, agent_ctx)
+        return resolved
 
     @staticmethod
     def _check_ancestor_symlinks(
@@ -102,11 +103,17 @@ class PrefixScope(ScopeStrategy):
         ``agent_root``. Protects against operator-seeded symlinks in the
         non-existent-tail case where the single ``resolve`` call would not
         traverse them.
+
+        A target outside ``agent_root`` raises. It used to return silently, which
+        is how ``nx/../../<other>`` passed this check as well (80f5d7bd8533d688).
         """
         try:
             relative = abs_target.relative_to(agent_root)
         except ValueError:
-            return
+            raise ScopeViolation(
+                f"Path '{orig_value}' is outside the agent scope for '{agent_ctx.agent_id}'. "
+                f"Expected prefix: {agent_root}"
+            ) from None
 
         current = agent_root
         for part in relative.parts:

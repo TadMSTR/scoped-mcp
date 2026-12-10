@@ -36,10 +36,13 @@ class FilesystemModule(ToolModule):
         agent_root.mkdir(parents=True, exist_ok=True)
 
     def _resolve(self, path: str) -> str:
-        """Resolve a relative path to an absolute scoped path and enforce scope."""
+        """Resolve a path under the agent root, enforce scope, and return the checked path.
+
+        Every verb must act on the returned path. It is fully resolved, so the raw
+        input's ``..`` segments never reach mkdir, write_text or unlink.
+        """
         absolute = path if os.path.isabs(path) else self._scope.apply(path, self.agent_ctx)
-        self._scope.enforce(absolute, self.agent_ctx)
-        return absolute
+        return str(self._scope.resolve_checked(absolute, self.agent_ctx))
 
     @tool(mode="read")
     async def read_file(self, path: str) -> str:
