@@ -190,3 +190,23 @@ def test_namespace_scope_enforce_no_prefix(agent_ctx: AgentContext) -> None:
     scope = NamespaceScope()
     with pytest.raises(ScopeViolation):
         scope.enforce("mykey", agent_ctx)
+
+
+def test_existing_link_then_dotdot_follows_the_link(
+    tmp_base: Path, agent_ctx: AgentContext
+) -> None:
+    """The sibling of the missing-component case (FW-34): ``..`` after an existing symlink
+    climbs from the link's target, as the kernel does, not lexically back to the root."""
+    agent_root = tmp_base / "agents" / "test-agent-1"
+    outside = tmp_base / "outside" / "inner"
+    outside.mkdir(parents=True)
+    (agent_root / "out").symlink_to(outside)
+    scope = PrefixScope(str(tmp_base))
+    with pytest.raises(ScopeViolation, match="is outside the agent scope"):
+        scope.enforce(scope.apply("out/../x.txt", agent_ctx), agent_ctx)
+
+    deep = agent_root / "a" / "b"
+    deep.mkdir(parents=True)
+    (agent_root / "in").symlink_to(deep)
+    got = scope.resolve_checked(scope.apply("in/../x.txt", agent_ctx), agent_ctx)
+    assert got == (agent_root / "a" / "x.txt").resolve()

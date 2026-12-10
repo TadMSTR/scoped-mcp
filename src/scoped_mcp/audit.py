@@ -742,8 +742,10 @@ def _agent_facing_error(exc: Exception, tool_name: str, agent_id: str) -> Except
       credential for a webhook module (code review bf70804095cc332e). Only the method and
       status, or the transport error's class, reach the agent.
     - Anything else keeps its text, but every known secret value in it is redacted, the
-      same by-value pass the log sinks run. ``mask_error_details`` stays off: it would hide
-      the validation and scope errors agents act on.
+      same by-value pass the log sinks run, and so is the userinfo of every ``scheme://``
+      URL, which catches a credential scoped-mcp was never configured with (an upstream's
+      own). ``mask_error_details`` stays off: it would hide the validation and scope errors
+      agents act on.
     """
     from fastmcp.exceptions import ToolError
 
@@ -753,7 +755,7 @@ def _agent_facing_error(exc: Exception, tool_name: str, agent_id: str) -> Except
         text = exc.upstream_text
         if _response_filter is not None:
             text = _response_filter.filter_response(text, tool_name, agent_id)
-        return ToolError(_redact_values(text))
+        return ToolError(_redact_error_text(text))
 
     http_text = _http_error_text(exc)
     if http_text is not None:
@@ -763,10 +765,16 @@ def _agent_facing_error(exc: Exception, tool_name: str, agent_id: str) -> Except
         text = str(exc)
     except Exception:
         return ToolError(f"tool failed: {type(exc).__name__}")
-    redacted = _redact_values(text)
+    redacted = _redact_error_text(text)
     if redacted == text:
         return None  # nothing to hide: FastMCP reports it as it always has
     return ToolError(redacted)
+
+
+def _redact_error_text(text: str) -> str:
+    """Known secret values, then URL userinfo. Not the pattern passes (hex, JWT, bearer):
+    they would blank ordinary ids, such as commit SHAs, that agents need in error text."""
+    return _redact_url_userinfo(_redact_values(text))
 
 
 def _http_error_text(exc: Exception) -> str | None:

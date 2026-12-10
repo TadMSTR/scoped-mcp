@@ -164,3 +164,23 @@ def test_ordinary_tool_error_is_unchanged() -> None:
     result = _agent_sees(_Plain(CTX, {}, {}), "send")
     assert result.is_error
     assert "content must not be empty" in result.content[0].text
+
+
+def test_url_userinfo_in_tool_error_is_redacted_even_when_not_configured() -> None:
+    """By-value redaction only knows configured secrets. A credential in URL userinfo that
+    scoped-mcp never saw (an upstream's own, say) is caught by the userinfo pass."""
+    password = "p" * 20
+
+    class _Userinfo(ToolModule):
+        name: ClassVar[str] = "userinfo"
+        required_credentials: ClassVar[list[str]] = []
+
+        @tool(mode="write")
+        async def send(self) -> bool:
+            raise ValueError(f"could not reach https://svc:{password}@db.example.test/x")
+
+    result = _agent_sees(_Userinfo(CTX, {}, {}), "send")
+    assert result.is_error
+    text = result.content[0].text
+    assert password not in text
+    assert "https://***@db.example.test/x" in text

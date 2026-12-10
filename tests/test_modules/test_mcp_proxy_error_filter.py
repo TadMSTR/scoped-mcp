@@ -176,3 +176,29 @@ def test_upstream_tool_error_str_does_not_carry_the_upstream_text() -> None:
     assert exc.upstream_text == UPSTREAM_TEXT
     assert SECRET not in str(exc)
     assert "401" not in str(exc)
+
+
+def test_upstream_error_url_userinfo_is_redacted() -> None:
+    """The upstream's text is not ours to know: a userinfo credential no filter rule matches
+    is still removed before it reaches the agent."""
+    password = "w" * 20
+    text_with_userinfo = f"connect failed: postgres://app:{password}@db.example.test/main"
+
+    class _Upstream:
+        async def call_tool(self, *_a: Any, **_k: Any) -> Any:
+            from mcp.types import TextContent
+
+            return SimpleNamespace(
+                is_error=True,
+                content=[TextContent(type="text", text=text_with_userinfo)],
+                data=None,
+            )
+
+    up = _upstream()  # discovery only
+    with patch("scoped_mcp.modules.mcp_proxy.Client", lambda *_a, **_k: FastMCPClient(up)):
+        mod = _module()
+    mod._persistent_client = _Upstream()
+    result = asyncio.run(_via_broker(mod))
+    assert result.is_error
+    assert password not in result.content[0].text
+    assert "postgres://***@db.example.test/main" in result.content[0].text
