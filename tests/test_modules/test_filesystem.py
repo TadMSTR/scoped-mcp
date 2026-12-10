@@ -231,3 +231,73 @@ async def test_write_uses_the_checked_path(nested_fs: FilesystemModule, nested_b
     assert await nested_fs.write_file("missing/../ok.txt", "fine") is True
     assert (agent_root / "ok.txt").read_text() == "fine"
     assert not (agent_root / "missing").exists()
+
+
+# ── delete_file acts on the named entry, not a symlink's target ───────────────
+#
+# A symlink inside the root is an entry like any other: deleting it removes the link and
+# leaves its target alone. The scope check still resolves the link, so a link that points
+# outside the root is refused, and nothing is deleted.
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "name",
+    ["link", "./link", "sub/../link", "link/", "nested/link"],
+)
+async def test_delete_symlink_removes_link_not_target(
+    fs_module: FilesystemModule, base_path: Path, name: str
+) -> None:
+    agent_root = base_path / "agents" / "test-agent-1"
+    (agent_root / "sub").mkdir()
+    (agent_root / "nested").mkdir()
+    target = agent_root / "target.txt"
+    target.write_text("keep")
+    link_dir = agent_root / "nested" if name.startswith("nested/") else agent_root
+    link = link_dir / "link"
+    link.symlink_to(target)
+
+    assert await fs_module.delete_file(name) is True
+
+    assert not link.is_symlink() and not link.exists()
+    assert target.read_text() == "keep"
+
+
+@pytest.mark.asyncio
+async def test_delete_symlink_to_directory_is_refused(
+    fs_module: FilesystemModule, base_path: Path
+) -> None:
+    agent_root = base_path / "agents" / "test-agent-1"
+    (agent_root / "d").mkdir()
+    (agent_root / "d" / "f.txt").write_text("keep")
+    (agent_root / "dlink").symlink_to(agent_root / "d")
+    with pytest.raises(IsADirectoryError):
+        await fs_module.delete_file("dlink")
+    assert (agent_root / "dlink").is_symlink()
+    assert (agent_root / "d" / "f.txt").read_text() == "keep"
+
+
+@pytest.mark.asyncio
+async def test_delete_symlink_pointing_outside_is_refused(
+    fs_module: FilesystemModule, base_path: Path
+) -> None:
+    agent_root = base_path / "agents" / "test-agent-1"
+    outside = base_path / "outside.txt"
+    outside.write_text("keep")
+    (agent_root / "out").symlink_to(outside)
+    with pytest.raises(ScopeViolation):
+        await fs_module.delete_file("out")
+    assert (agent_root / "out").is_symlink()
+    assert outside.read_text() == "keep"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", [".", "..", "sub/..", ""])
+async def test_delete_directory_names_are_refused(
+    fs_module: FilesystemModule, base_path: Path, name: str
+) -> None:
+    agent_root = base_path / "agents" / "test-agent-1"
+    (agent_root / "sub").mkdir()
+    with pytest.raises((IsADirectoryError, ScopeViolation)):
+        await fs_module.delete_file(name)
+    assert (agent_root / "sub").is_dir()

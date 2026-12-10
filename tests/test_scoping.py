@@ -167,6 +167,44 @@ def test_resolve_checked_returns_normalised_path(tmp_base: Path, agent_ctx: Agen
     assert got == tmp_base.resolve() / "agents" / "test-agent-1" / "sub" / "f.txt"
 
 
+@pytest.mark.parametrize(
+    ("rel", "expected"),
+    [
+        ("in/../../x.txt", "x.txt"),
+        ("in/../x.txt", "a/x.txt"),
+        ("in/../../../test-agent-1/a/y.txt", "a/y.txt"),
+    ],
+)
+def test_resolve_checked_dotdot_after_in_scope_symlink(
+    tmp_base: Path, agent_ctx: AgentContext, rel: str, expected: str
+) -> None:
+    """``..`` after a symlink is resolved against the link's target, as the kernel does.
+    The lexical projection of these paths leaves the root; the resolved path does not, so
+    they are in scope (a 1.22.1 behaviour the realpath change briefly refused)."""
+    agent_root = tmp_base / "agents" / "test-agent-1"
+    (agent_root / "a" / "b").mkdir(parents=True)
+    (agent_root / "in").symlink_to(agent_root / "a" / "b")
+    scope = PrefixScope(str(tmp_base))
+    got = scope.resolve_checked(scope.apply(rel, agent_ctx), agent_ctx)
+    assert got == agent_root.resolve() / expected
+
+
+@pytest.mark.parametrize(
+    "rel",
+    ["in/../../../x.txt", "in/../../../test-agent-2/x.txt", "in/../../../../escaped.txt"],
+)
+def test_resolve_checked_dotdot_after_symlink_still_refuses_escape(
+    tmp_base: Path, agent_ctx: AgentContext, rel: str
+) -> None:
+    """Control: the same shape is refused once the resolved path leaves the root."""
+    agent_root = tmp_base / "agents" / "test-agent-1"
+    (agent_root / "a" / "b").mkdir(parents=True)
+    (agent_root / "in").symlink_to(agent_root / "a" / "b")
+    scope = PrefixScope(str(tmp_base))
+    with pytest.raises(ScopeViolation):
+        scope.resolve_checked(scope.apply(rel, agent_ctx), agent_ctx)
+
+
 # ── NamespaceScope ────────────────────────────────────────────────────────────
 
 

@@ -90,7 +90,12 @@ class PrefixScope(ScopeStrategy):
 
         # Defence in depth (audit finding M8): after realpath this should find
         # nothing, but it is cheap and it does not depend on realpath's semantics.
-        self._check_ancestor_symlinks(Path(os.path.abspath(value)), agent_root, value, agent_ctx)
+        # It walks the lexical path, so it only applies while that path stays under
+        # the root. ``in/../../x`` with ``in`` a link deeper into the root leaves the
+        # root lexically and resolves inside it; realpath above is what decides that.
+        lexical = Path(os.path.abspath(value))
+        if lexical.is_relative_to(agent_root):
+            self._check_ancestor_symlinks(lexical, agent_root, value, agent_ctx)
         return resolved
 
     @staticmethod
@@ -99,9 +104,9 @@ class PrefixScope(ScopeStrategy):
     ) -> None:
         """Walk each existing component of ``abs_target`` under ``agent_root``
         and raise if any component is a symlink whose target escapes
-        ``agent_root``. Protects against operator-seeded symlinks in the
-        non-existent-tail case where the single ``resolve`` call would not
-        traverse them.
+        ``agent_root``. A second check on operator-seeded symlinks: ``realpath``
+        in ``resolve_checked`` already follows them, dangling ones included, so
+        this walk should find nothing after it.
 
         A target outside ``agent_root`` raises. It used to return silently
         (80f5d7bd8533d688).
