@@ -105,8 +105,9 @@ class PrefixScope(ScopeStrategy):
         """Walk each existing component of ``abs_target`` under ``agent_root``
         and raise if any component is a symlink whose target escapes
         ``agent_root``. A second check on operator-seeded symlinks: ``realpath``
-        in ``resolve_checked`` already follows them, dangling ones included, so
-        this walk should find nothing after it.
+        in ``resolve_checked`` already follows them, dangling ones included, but
+        this walk still refuses a path that leaves ``agent_root`` through one link
+        and comes back in through another, which ``realpath`` accepts.
 
         A target outside ``agent_root`` raises. It used to return silently
         (80f5d7bd8533d688).

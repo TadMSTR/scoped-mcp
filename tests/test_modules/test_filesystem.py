@@ -292,6 +292,25 @@ async def test_delete_symlink_pointing_outside_is_refused(
 
 
 @pytest.mark.asyncio
+async def test_delete_link_in_other_agent_dir_pointing_into_root_is_refused(
+    fs_module: FilesystemModule, other_fs_module: FilesystemModule, base_path: Path
+) -> None:
+    # The path's realpath lands in this agent's root, so resolve_checked accepts it.
+    # Only _entry's parent check stops delete_file unlinking the other agent's entry.
+    agent_root = base_path / "agents" / "test-agent-1"
+    other_root = base_path / "agents" / "test-agent-2"
+    other_root.mkdir(parents=True, exist_ok=True)
+    target = agent_root / "target.txt"
+    target.write_text("keep")
+    (other_root / "lnk").symlink_to(target)
+
+    with pytest.raises(ScopeViolation):
+        await fs_module.delete_file("../test-agent-2/lnk")
+    assert (other_root / "lnk").is_symlink()
+    assert target.read_text() == "keep"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("name", [".", "..", "sub/..", ""])
 async def test_delete_directory_names_are_refused(
     fs_module: FilesystemModule, base_path: Path, name: str
