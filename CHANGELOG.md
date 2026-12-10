@@ -17,14 +17,19 @@ the request URL.
 - **filesystem: `write_file` could write outside the agent root.** The scope check for a
   path that does not exist yet did not normalise it the way the kernel later does.
   `PrefixScope` now checks `os.path.realpath` of the whole path and returns the path it
-  checked (`resolve_checked`), and every filesystem verb acts on that path. The ancestor
-  symlink walk raises for a target outside the root instead of returning silently.
+  checked (`resolve_checked`), and every filesystem verb acts on that path. `delete_file`
+  on a symlink inside the root removes the link, as in 1.22.1, not the link's target, and a
+  `..` after a symlink into a deeper directory resolves against the link's target, as the
+  kernel does.
 - **mcp_proxy: upstream error results skipped `response_filters`.** The proxy left fastmcp's
   `raise_on_error=True`, so an upstream `isError` result became an exception before
   `@audited` ran the response filter, and the agent got the upstream text as it was. Every
   upstream call now uses `raise_on_error=False`; the error text goes through the same rules
   as a success result (redact, block or warn) and still reaches the agent as a tool error.
-  The audit record is still `tool_error` with the class name only, now `UpstreamToolError`.
+  A JSON-RPC error response to the call (invalid params, unknown tool, a protocol error
+  from a server on another SDK), which the client raises rather than returns, takes the same
+  path. The audit record is still `tool_error` with the class name only, now
+  `UpstreamToolError`.
 - **Webhook URLs in HTTP error text.** `httpx.HTTPStatusError`'s message carries the request
   URL, which is the credential for `discord_webhook` and `slack_webhook`, and holds the topic
   for `ntfy`. `@audited` now reduces httpx errors to the method and status
@@ -41,6 +46,8 @@ the request URL.
 - A test now pins that `_run_serve` passes the middleware stack it built, HITL included, to
   `build_server`. Dropping that argument used to leave the suite green.
 - First non-2xx tests for `discord_webhook`, `slack_webhook` and `ntfy`.
+- Upstream JSON-RPC errors are driven through the broker on every transport, with the
+  response filter on and off.
 
 ### Dependencies
 - Merged Dependabot updates: pydantic 2.14.4 (PR #148), pyyaml 6.0.4 (PR #149), sqlglot 30.33.0

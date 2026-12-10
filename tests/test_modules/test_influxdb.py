@@ -96,7 +96,7 @@ def test_build_query_or_logical_op(influx_module: InfluxDBModule) -> None:
     assert 'r.host == "a" or r.host == "b"' in flux
 
 
-def test_build_query_string_value_is_json_escaped(influx_module: InfluxDBModule) -> None:
+def test_build_query_string_value_is_flux_escaped(influx_module: InfluxDBModule) -> None:
     """Strings with quotes / backslashes cannot break out of the Flux literal."""
     flux = influx_module._build_query(
         "metrics",
@@ -104,7 +104,7 @@ def test_build_query_string_value_is_json_escaped(influx_module: InfluxDBModule)
         "-1h",
         "now()",
     )
-    # json.dumps escapes the embedded quote, so the Flux literal stays closed.
+    # _flux_string escapes the embedded quote, so the Flux literal stays closed.
     assert '"evil\\") |> drop(columns:[\\""' in flux
 
 

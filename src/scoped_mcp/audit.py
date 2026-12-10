@@ -741,11 +741,12 @@ def _agent_facing_error(exc: Exception, tool_name: str, agent_id: str) -> Except
     - httpx errors: ``str(HTTPStatusError)`` carries the request URL, which is the
       credential for a webhook module (code review bf70804095cc332e). Only the method and
       status, or the transport error's class, reach the agent.
-    - Anything else keeps its text, but every known secret value in it is redacted, the
-      same by-value pass the log sinks run, and so is the userinfo of every ``scheme://``
-      URL, which catches a credential scoped-mcp was never configured with (an upstream's
-      own). ``mask_error_details`` stays off: it would hide the validation and scope errors
-      agents act on.
+    - Anything else keeps its text, but known secret values in it are redacted by the
+      same by-value pass the log sinks run (so values ``_is_redactable_value`` skips,
+      shorter than ``_MIN_REDACT_VALUE_LEN`` or all digits, are left as they are), and
+      so is the userinfo of every ``scheme://`` URL, which catches a credential
+      scoped-mcp was never configured with (an upstream's own). ``mask_error_details``
+      stays off: it would hide the validation and scope errors agents act on.
     """
     from fastmcp.exceptions import ToolError
 
