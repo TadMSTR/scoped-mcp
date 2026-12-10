@@ -562,3 +562,55 @@ def test_write_points_rejects_non_dict_tags(influx_module: InfluxDBModule) -> No
 def test_write_points_rejects_non_int_time(influx_module: InfluxDBModule) -> None:
     with pytest.raises(ValueError, match="time must be an int"):
         _wp(influx_module, [{"fields": {"x": 1}, "time": "soon"}])
+
+
+# ── Flux string literals (code review e8b8299c9a60530a, d628d9846440e453) ─────
+# json.dumps left "${" intact, so Flux evaluated an agent's ${...} as an expression, and
+# turned non-ASCII into \uXXXX, which Flux strings do not accept. Exact literals asserted.
+
+
+def _filter_literal(influx_module: InfluxDBModule, value: str) -> str:
+    flux = influx_module._build_query(
+        "metrics", [{"field": "host", "op": "==", "value": value}], "-1h", "now()"
+    )
+    return flux.rsplit("r.host == ", 1)[1].removesuffix(")")
+
+
+@pytest.mark.parametrize(
+    ("value", "literal"),
+    [
+        ("${", r'"\${"'),
+        (
+            '${string(v: from(bucket: "other"))}',
+            r'"\${string(v: from(bucket: \"other\"))}"',
+        ),
+        ('a"${x}', r'"a\"\${x}"'),
+        ("\\${x}", r'"\\\${x}"'),  # a backslash before ${ stays a literal backslash
+        ("$x {y} $ {z}", r'"$x {y} $ {z}"'),  # only the "${" pair is special
+        ("Zürich 日本", '"Zürich 日本"'),  # UTF-8 as is, no \u escapes
+        ("a\nb\rc\td", r'"a\nb\rc\td"'),
+        ("nul\x00bell\x07del\x7f", r'"nul\x00bell\x07del\x7f"'),
+        ("plain", '"plain"'),
+    ],
+)
+def test_filter_string_is_a_flux_literal(
+    influx_module: InfluxDBModule, value: str, literal: str
+) -> None:
+    assert _filter_literal(influx_module, value) == literal
+
+
+def test_filter_string_rejects_lone_surrogate(influx_module: InfluxDBModule) -> None:
+    with pytest.raises(ValueError, match="UTF-8"):
+        _filter_literal(influx_module, "bad\ud800")
+
+
+def test_bucket_and_measurement_use_flux_literals(agent_ctx: AgentContext) -> None:
+    mod = InfluxDBModule(
+        agent_ctx=agent_ctx,
+        credentials={"INFLUXDB_URL": "http://influxdb.test", "INFLUXDB_TOKEN": "EXAMPLE_TOKEN"},
+        config={"org": "testorg", "buckets": ["métriques"]},
+    )
+    flux = mod._build_query(
+        "métriques", [{"field": "host", "op": "==", "value": "a"}], "-1h", "now()"
+    )
+    assert flux.startswith('from(bucket: "métriques")')

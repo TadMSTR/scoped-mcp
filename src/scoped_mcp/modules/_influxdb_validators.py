@@ -6,7 +6,6 @@ private (_-prefixed) — do not re-export from __init__.py.
 
 from __future__ import annotations
 
-import json
 import re
 from typing import Any
 
@@ -49,13 +48,50 @@ def _validate_time(value: str) -> str:
     )
 
 
+_FLUX_ESCAPES = {"\\": "\\\\", '"': '\\"', "\n": "\\n", "\r": "\\r", "\t": "\\t"}
+
+
+def _flux_string(value: str) -> str:
+    """Render ``value`` as a Flux string literal that evaluates to exactly ``value``.
+
+    Flux spec, "String literals" (https://docs.influxdata.com/flux/v0/spec/lexical-elements/):
+    the escapes are ``\\n \\r \\t \\" \\\\ \\${`` plus ``\\xHH`` bytes, and ``${expr}``
+    inside a string is evaluated. json.dumps left ``${`` live, so a filter value could run
+    a Flux expression (code review e8b8299c9a60530a), and it emitted ``\\u`` escapes, which
+    Flux does not have (d628d9846440e453). One pass, character by character, so an escape
+    never gets re-escaped. Other control characters become ``\\xHH``; non-ASCII stays as
+    UTF-8.
+    """
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ValueError("Flux string values must be valid UTF-8 (lone surrogate)") from None
+    out = ['"']
+    i = 0
+    while i < len(value):
+        c = value[i]
+        if c == "$" and value.startswith("{", i + 1):
+            out.append("\\${")
+            i += 2
+            continue
+        if c in _FLUX_ESCAPES:
+            out.append(_FLUX_ESCAPES[c])
+        elif c < " " or c == "\x7f":
+            out.append(f"\\x{ord(c):02x}")
+        else:
+            out.append(c)
+        i += 1
+    out.append('"')
+    return "".join(out)
+
+
 def _render_filter_value(value: Any) -> str:
     if isinstance(value, bool):
         return "true" if value else "false"
     if isinstance(value, int | float):
         return repr(value)
     if isinstance(value, str):
-        return json.dumps(value)
+        return _flux_string(value)
     raise ValueError(f"Unsupported filter value type: {type(value).__name__}")
 
 

@@ -8,8 +8,9 @@ filter input and validated tokens.
 Security model (2026-04-16 audit, findings H1 / M2 / M3):
 - ``query()`` takes a list of structured filter dicts, not a raw Flux predicate.
   Each filter's field name is matched against a Flux identifier regex, its op
-  against a closed set, and its value is rendered by type (strings go through
-  ``json.dumps`` for quote-safe escaping).
+  against a closed set, and its value is rendered by type. Strings, and the bucket
+  and measurement names, go through ``_flux_string``, which escapes quotes,
+  backslashes and ``${`` (Flux string interpolation) per the Flux spec.
 - Time range inputs (``range_start`` / ``range_stop``) are matched against a
   validator that accepts RFC3339 literals, Flux duration literals, and ``now()``.
 - Measurement names go through ``_MEASUREMENT_PATTERN`` wherever they're used.
@@ -28,7 +29,6 @@ Required credentials:
 
 from __future__ import annotations
 
-import json
 from typing import Any, ClassVar, Literal
 
 import httpx
@@ -39,6 +39,7 @@ from ._base import ToolModule, tool
 from ._influxdb_validators import (
     _LOGICAL_OPS,
     _escape_tag,
+    _flux_string,
     _parse_flux_csv,
     _render_field_value,
     _render_filter,
@@ -95,7 +96,8 @@ class InfluxDBModule(ToolModule):
     ) -> str:
         """Build a Flux query from structured filter input. No agent-controlled
         string is interpolated into the Flux source — every segment is either a
-        validated token or a value rendered through ``_render_filter_value``.
+        validated token or a Flux string literal from ``_flux_string``, in which
+        ``${`` is escaped, so nothing in a value is evaluated.
         """
         if not isinstance(filters, list) or not filters:
             raise ValueError("filters must be a non-empty list of {field, op, value} dicts")
@@ -109,7 +111,7 @@ class InfluxDBModule(ToolModule):
         start = _validate_time(range_start)
         stop = _validate_time(range_stop)
         return (
-            f"from(bucket: {json.dumps(bucket)})\n"
+            f"from(bucket: {_flux_string(bucket)})\n"
             f"  |> range(start: {start}, stop: {stop})\n"
             f"  |> filter(fn: (r) => {filter_expr})"
         )
@@ -168,7 +170,7 @@ class InfluxDBModule(ToolModule):
         self._validate_bucket(bucket)
         flux = (
             'import "influxdata/influxdb/schema"\n'
-            f"schema.measurements(bucket: {json.dumps(bucket)})"
+            f"schema.measurements(bucket: {_flux_string(bucket)})"
         )
         async with httpx.AsyncClient(timeout=15.0) as client:
             resp = await client.post(
@@ -194,14 +196,14 @@ class InfluxDBModule(ToolModule):
         """
         self._validate_bucket(bucket)
         _validate_measurement(measurement)
-        predicate = f"(r) => r._measurement == {json.dumps(measurement)}"
+        predicate = f"(r) => r._measurement == {_flux_string(measurement)}"
         flux_fields = (
             'import "influxdata/influxdb/schema"\n'
-            f"schema.fieldKeys(bucket: {json.dumps(bucket)}, predicate: {predicate})"
+            f"schema.fieldKeys(bucket: {_flux_string(bucket)}, predicate: {predicate})"
         )
         flux_tags = (
             'import "influxdata/influxdb/schema"\n'
-            f"schema.tagKeys(bucket: {json.dumps(bucket)}, predicate: {predicate})"
+            f"schema.tagKeys(bucket: {_flux_string(bucket)}, predicate: {predicate})"
         )
         async with httpx.AsyncClient(timeout=15.0) as client:
             r_fields = await client.post(
