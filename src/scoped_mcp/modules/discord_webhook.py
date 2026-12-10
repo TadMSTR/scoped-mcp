@@ -1,7 +1,8 @@
 """Discord webhook module — send messages via a Discord webhook URL.
 
 Write-only. Same pattern as slack_webhook — one URL = one channel.
-Credential isolation: the agent never sees the webhook URL.
+Credential isolation: the agent never sees the webhook URL, error text included
+(@audited reduces an httpx error to its method and status).
 
 Required credentials:
     DISCORD_WEBHOOK_URL: full Discord webhook URL

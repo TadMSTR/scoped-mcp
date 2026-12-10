@@ -1,7 +1,8 @@
 """Slack webhook module — send messages via an incoming webhook URL.
 
 Write-only. No room/recipient scoping needed — one webhook URL = one channel.
-Credential isolation: the agent never sees the webhook URL.
+Credential isolation: the agent never sees the webhook URL, error text included
+(@audited reduces an httpx error to its method and status).
 
 Required credentials:
     SLACK_WEBHOOK_URL: full Slack incoming webhook URL

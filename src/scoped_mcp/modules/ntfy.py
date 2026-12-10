@@ -1,7 +1,8 @@
 """ntfy module — push notifications to an ntfy topic.
 
 Write-only. No resource scoping needed — credential isolation is the protection:
-the agent never sees the ntfy URL or token; it only calls send().
+the agent never sees the ntfy URL, topic or token, error text included (@audited
+reduces an httpx error to its method and status); it only calls send().
 
 Config:
     topic (str): required — topic name. Supports {agent_id} template.
