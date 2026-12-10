@@ -729,6 +729,85 @@ def _set_result_span_attributes(annotations: dict[str, Any]) -> None:
         pass
 
 
+def _agent_facing_error(exc: Exception, tool_name: str, agent_id: str) -> Exception | None:
+    """The exception the agent should get in place of ``exc``, or None to re-raise it.
+
+    FastMCP sends a tool exception's text to the client, so text that did not come from
+    scoped-mcp itself is screened here, on the one path every tool call takes.
+
+    - ``UpstreamToolError`` (an upstream ``isError`` result, from mcp_proxy): the upstream
+      text goes through the same response filter as a success result. A ``block`` rule
+      raises its own error from here, so the upstream text never reaches the agent.
+    - httpx errors: ``str(HTTPStatusError)`` carries the request URL, which is the
+      credential for a webhook module (code review bf70804095cc332e). Only the method and
+      status, or the transport error's class, reach the agent.
+    - Anything else keeps its text, but known secret values in it are redacted by the
+      same by-value pass the log sinks run (so values ``_is_redactable_value`` skips,
+      shorter than ``_MIN_REDACT_VALUE_LEN`` or all digits, are left as they are), and
+      so is the userinfo of every ``scheme://`` URL, which catches a credential
+      scoped-mcp was never configured with (an upstream's own). ``mask_error_details``
+      stays off: it would hide the validation and scope errors agents act on.
+    """
+    from fastmcp.exceptions import ToolError
+
+    from .exceptions import UpstreamToolError
+
+    if isinstance(exc, UpstreamToolError):
+        text = exc.upstream_text
+        if _response_filter is not None:
+            text = _response_filter.filter_response(text, tool_name, agent_id)
+        return ToolError(_redact_error_text(text))
+
+    http_text = _http_error_text(exc)
+    if http_text is not None:
+        return ToolError(http_text)
+
+    try:
+        text = str(exc)
+    except Exception:
+        return ToolError(f"tool failed: {type(exc).__name__}")
+    redacted = _redact_error_text(text)
+    if redacted == text:
+        return None  # nothing to hide: FastMCP reports it as it always has
+    return ToolError(redacted)
+
+
+def _redact_error_text(text: str) -> str:
+    """Known secret values, then URL userinfo. Not the pattern passes (hex, JWT, bearer):
+    they would blank ordinary ids, such as commit SHAs, that agents need in error text."""
+    return _redact_url_userinfo(_redact_values(text))
+
+
+def _http_error_text(exc: Exception) -> str | None:
+    """The agent-facing text for an httpx error, without its URL; None if not one."""
+    try:
+        import httpx
+    except ImportError:  # pragma: no cover - fastmcp depends on httpx
+        return None
+
+    def _method() -> str:
+        try:
+            return exc.request.method  # type: ignore[attr-defined]
+        except (AttributeError, RuntimeError):  # RequestError without a request attached
+            return "HTTP"
+
+    if isinstance(exc, httpx.HTTPStatusError):
+        code = exc.response.status_code
+        # The standard phrase, not the response's: the reason line is the server's text.
+        text = f"upstream {_method()} returned HTTP {code} {httpx.codes.get_reason_phrase(code)}"
+        if code == 429:
+            text += "; rate limited, retry later"
+        return text.strip()
+    if isinstance(exc, httpx.RequestError):
+        text = f"upstream {_method()} request failed: {type(exc).__name__}"
+        if isinstance(exc, httpx.TimeoutException):
+            text += "; retry later"
+        return text
+    if isinstance(exc, httpx.InvalidURL):
+        return "upstream request failed: InvalidURL"
+    return None
+
+
 def audited(tool_name: str) -> Callable:
     """Decorator factory that wraps a tool handler with audit logging.
 
@@ -840,6 +919,9 @@ def audited(tool_name: str) -> Callable:
                         )
                         _t.add_done_callback(lambda _: None)
 
+                replacement = _agent_facing_error(exc, tool_name, agent_id)
+                if replacement is not None:
+                    raise replacement from None
                 raise
             finally:
                 _call_annotations.reset(token)

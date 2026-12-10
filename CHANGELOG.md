@@ -7,6 +7,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.22.2] — 2026-12-10
+
+Security release. Fixes from a code review of 1.22.1. Two of them change what agents see:
+proxied upstream errors now go through `response_filters`, and HTTP errors no longer carry
+the request URL.
+
+### Security
+- **filesystem: `write_file` could write outside the agent root.** The scope check for a
+  path that does not exist yet did not normalise it the way the kernel later does.
+  `PrefixScope` now checks `os.path.realpath` of the whole path and returns the path it
+  checked (`resolve_checked`), and every filesystem verb acts on that path. `delete_file`
+  on a symlink inside the root removes the link, as in 1.22.1, not the link's target, and a
+  `..` after a symlink into a deeper directory resolves against the link's target, as the
+  kernel does.
+- **mcp_proxy: upstream error results skipped `response_filters`.** The proxy left fastmcp's
+  `raise_on_error=True`, so an upstream `isError` result became an exception before
+  `@audited` ran the response filter, and the agent got the upstream text as it was. Every
+  upstream call now uses `raise_on_error=False`; the error text goes through the same rules
+  as a success result (redact, block or warn) and still reaches the agent as a tool error.
+  A JSON-RPC error response to the call (invalid params, unknown tool, a protocol error
+  from a server on another SDK), which the client raises rather than returns, takes the same
+  path. The audit record is still `tool_error` with the class name only, now
+  `UpstreamToolError`.
+- **Webhook URLs in HTTP error text.** `httpx.HTTPStatusError`'s message carries the request
+  URL, which is the credential for `discord_webhook` and `slack_webhook`, and holds the topic
+  for `ntfy`. `@audited` now reduces httpx errors to the method and status
+  (`upstream POST returned HTTP 400 Bad Request`), or the transport error's class, for every
+  module. Any other tool error has known secret values and URL userinfo redacted, by the
+  same passes the log sinks use. `mask_error_details` stays off, so validation and scope
+  errors still read as before.
+- **influxdb: filter values were not escaped for Flux string interpolation.** String values
+  were rendered with `json.dumps`, a JSON escaper, not a Flux one. Strings, bucket and
+  measurement names are now rendered as Flux string literals per the Flux spec (`\xHH` for
+  control characters, UTF-8 instead of `\u` escapes, which Flux rejected).
+
+### Tests
+- A test now pins that `_run_serve` passes the middleware stack it built, HITL included, to
+  `build_server`. Dropping that argument used to leave the suite green.
+- First non-2xx tests for `discord_webhook`, `slack_webhook` and `ntfy`.
+- Upstream JSON-RPC errors are driven through the broker on every transport, with the
+  response filter on and off.
+
+### Dependencies
+- Merged Dependabot updates: pydantic 2.14.4 (PR #148), pyyaml 6.0.4 (PR #149), sqlglot 30.33.0
+  (PR #147), the opentelemetry group 1.46.1 / 0.67b1 (PR #151; the 0.67 breaking changes are in
+  the Logs API, which scoped-mcp does not use), pytest 9.2.0, pytest-asyncio 1.5.0 and ruff
+  0.17.5 (PR #131), and the setup-uv (PR #150), scorecard-action (PR #146) and codeql-action (PR #139)
+  workflow pins.
+
 ## [1.22.1] — 2026-11-15
 
 Dependency release. No new verb, module or manifest change, and no application code changed.

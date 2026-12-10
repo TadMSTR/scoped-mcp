@@ -60,8 +60,10 @@ For filesystem paths, object storage keys, and any prefix-addressable resource.
 
 **Defenses:**
 - Resolves symlinks before checking scope — a symlink pointing outside the prefix is an escape attempt
-- Handles non-existent paths (write targets) by resolving the nearest existing ancestor, then walks each existing ancestor component to catch operator-seeded symlinks that escape
-- Catches `../` traversal by resolving to absolute path before comparing
+- Checks `os.path.realpath` of the whole path, which follows every symlink in the existing prefix (dangling ones included). After a missing component it collapses `..` lexically, which the kernel does not (it returns ENOENT); that is safe only because `resolve_checked` returns the checked path, and the filesystem verbs act on it rather than on the raw input
+- As a second check, while the path is lexically under the root, walks each existing component and refuses a symlink that escapes it. This also refuses a path that leaves the root through one link and comes back through another, which `realpath` alone accepts
+- `delete_file` acts on the entry the path names, so its parent goes through the same scope check: a path that leaves the root lexically and names a link elsewhere that points back in is refused
+- `delete_file` removes a symlink itself, not its target; a symlink whose target is outside the root is refused
 
 **Operator guidance:** Do not pre-seed symbolic links inside an agent scope directory. The built-in filesystem module does not create symlinks; if your deployment process does, place them outside any agent scope. The defense-in-depth ancestor-walk catches the common case, but the safest posture is to keep scope directories free of links entirely.
 

@@ -315,7 +315,9 @@ async def test_proxy_reconnects_and_retries_on_dead_transport(stdio_module) -> N
 
     assert result == {"ok": True}
     dead.call_tool.assert_called_once()  # first attempt hit the dead transport
-    fresh.call_tool.assert_called_once_with("log_event", arguments={})  # retry succeeded
+    fresh.call_tool.assert_called_once_with(
+        "log_event", arguments={}, raise_on_error=False
+    )  # retry succeeded
     assert stdio_module._persistent_client is fresh
 
 

@@ -265,3 +265,62 @@ def test_run_serve_refuses_non_loopback_bind(
     assert exc.value.code == 1
     build.return_value.run.assert_not_called()
     assert "non-loopback" in capsys.readouterr().err
+
+
+# ── _run_serve hands the built middleware stack to build_server (318452ad63ce99a7) ──
+# A mutation run showed `middleware=middleware` -> `middleware=[]` survived the suite:
+# nothing checked that the stack _build_middleware returns (HITL included) reaches the
+# server. Dropping it would let gated tools run unapproved with every test green.
+
+_HITL_MANIFEST = """\
+    agent_type: research
+    modules:
+      filesystem:
+        mode: read
+        config:
+          base_path: {base}
+    state_backend:
+      type: dragonfly
+      url: redis://127.0.0.1:1
+    hitl:
+      approval_required:
+        - filesystem.read_file
+"""
+
+
+def test_run_serve_passes_built_middleware_to_build_server(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import patch
+
+    from scoped_mcp import server as server_mod
+    from scoped_mcp.hitl import HitlMiddleware
+    from scoped_mcp.state import InProcessBackend
+
+    manifest = _write(tmp_path, _HITL_MANIFEST.format(base=tmp_path / "agents"))
+    monkeypatch.setenv("AGENT_ID", "dev")
+    monkeypatch.setenv("AGENT_TYPE", "research")
+    monkeypatch.delenv("OTEL_EXPORTER_OTLP_ENDPOINT", raising=False)
+    built: list[list] = []
+    real_build_middleware = server_mod._build_middleware
+
+    def _capture(**kwargs):
+        stack = real_build_middleware(**kwargs)
+        built.append(stack)
+        return stack
+
+    with (
+        patch("scoped_mcp.server.configure_logging"),
+        patch("scoped_mcp.server.build_state_backend", return_value=InProcessBackend()),
+        patch("scoped_mcp.server._build_middleware", side_effect=_capture),
+        patch("scoped_mcp.server.build_server") as build,
+        patch("scoped_mcp.server.signal.signal"),
+    ):
+        server_mod._run_serve(argparse.Namespace(manifest=manifest, transport="stdio"))
+
+    assert len(built) == 1
+    stack = built[0]
+    assert any(isinstance(m, HitlMiddleware) for m in stack)
+    build.assert_called_once()
+    assert build.call_args.kwargs["middleware"] is stack
+    build.return_value.run.assert_called_once_with(transport="stdio")

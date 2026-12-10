@@ -163,7 +163,7 @@ async def test_proxy_method_forwards_to_upstream(http_module):
     result = await methods[0](description="do a thing")
 
     mock_cm.call_tool.assert_called_once_with(
-        "submit_task", arguments={"description": "do a thing"}
+        "submit_task", arguments={"description": "do a thing"}, raise_on_error=False
     )
     assert result == {"task_id": "abc"}
 
@@ -346,7 +346,9 @@ async def test_stdio_proxy_call_uses_persistent_client(stdio_module):
         result = await methods[0]()
 
     MockClient.assert_not_called()
-    mock_persistent.call_tool.assert_called_once_with("log_event", arguments={})
+    mock_persistent.call_tool.assert_called_once_with(
+        "log_event", arguments={}, raise_on_error=False
+    )
     assert result == {"ok": True}
 
 
@@ -463,7 +465,9 @@ async def test_proxy_call_strips_none_kwargs(search_module):
     await method(query="hello", limit=None)
 
     # limit=None must be stripped; only query forwarded
-    mock_cm.call_tool.assert_called_once_with("search", arguments={"query": "hello"})
+    mock_cm.call_tool.assert_called_once_with(
+        "search", arguments={"query": "hello"}, raise_on_error=False
+    )
 
 
 # ---------------------------------------------------------------------------

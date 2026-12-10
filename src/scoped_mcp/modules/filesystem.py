@@ -36,10 +36,28 @@ class FilesystemModule(ToolModule):
         agent_root.mkdir(parents=True, exist_ok=True)
 
     def _resolve(self, path: str) -> str:
-        """Resolve a relative path to an absolute scoped path and enforce scope."""
+        """Resolve a path under the agent root, enforce scope, and return the checked path.
+
+        Every verb must act on the returned path. It is fully resolved, so the raw
+        input's ``..`` segments never reach mkdir, write_text or unlink.
+        """
         absolute = path if os.path.isabs(path) else self._scope.apply(path, self.agent_ctx)
-        self._scope.enforce(absolute, self.agent_ctx)
-        return absolute
+        return str(self._scope.resolve_checked(absolute, self.agent_ctx))
+
+    def _entry(self, path: str, resolved: str) -> Path:
+        """The directory entry ``path`` names, for verbs that act on the entry itself.
+
+        ``resolved`` follows a symlink in the last component, so unlinking it would
+        delete the link's target and leave the link. This keeps the last component as
+        written and resolves only its parent, through the same scope check. ``.``,
+        ``..`` and an empty name have no entry of their own: ``resolved`` is returned.
+        """
+        absolute = path if os.path.isabs(path) else self._scope.apply(path, self.agent_ctx)
+        absolute = absolute.rstrip("/") or absolute
+        parent, name = os.path.split(absolute)
+        if name in ("", ".", ".."):
+            return Path(resolved)
+        return self._scope.resolve_checked(parent, self.agent_ctx) / name
 
     @tool(mode="read")
     async def read_file(self, path: str) -> str:
@@ -112,5 +130,6 @@ class FilesystemModule(ToolModule):
             raise FileNotFoundError(f"File not found: {path}")
         if target.is_dir():
             raise IsADirectoryError(f"Path is a directory; cannot delete with delete_file: {path}")
-        target.unlink()
+        # The scope check above resolved a symlink to its target; delete the link itself.
+        self._entry(path, absolute).unlink()
         return True
