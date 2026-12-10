@@ -729,6 +729,28 @@ def _set_result_span_attributes(annotations: dict[str, Any]) -> None:
         pass
 
 
+def _agent_facing_error(exc: Exception, tool_name: str, agent_id: str) -> Exception | None:
+    """The exception the agent should get in place of ``exc``, or None to re-raise it.
+
+    FastMCP sends a tool exception's text to the client, so text that did not come from
+    scoped-mcp itself is screened here, on the one path every tool call takes.
+
+    - ``UpstreamToolError`` (an upstream ``isError`` result, from mcp_proxy): the upstream
+      text goes through the same response filter as a success result. A ``block`` rule
+      raises its own error from here, so the upstream text never reaches the agent.
+    """
+    from .exceptions import UpstreamToolError
+
+    if isinstance(exc, UpstreamToolError):
+        from fastmcp.exceptions import ToolError
+
+        text = exc.upstream_text
+        if _response_filter is not None:
+            text = _response_filter.filter_response(text, tool_name, agent_id)
+        return ToolError(text)
+    return None
+
+
 def audited(tool_name: str) -> Callable:
     """Decorator factory that wraps a tool handler with audit logging.
 
@@ -840,6 +862,9 @@ def audited(tool_name: str) -> Callable:
                         )
                         _t.add_done_callback(lambda _: None)
 
+                replacement = _agent_facing_error(exc, tool_name, agent_id)
+                if replacement is not None:
+                    raise replacement from None
                 raise
             finally:
                 _call_annotations.reset(token)

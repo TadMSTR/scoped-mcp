@@ -140,6 +140,7 @@ from mcp.types import (
 )
 from pydantic_core import to_json, to_jsonable_python
 
+from ..exceptions import UpstreamToolError
 from ..manifest import DEFAULT_MAX_BINARY_BYTES
 from . import mcp_proxy_config as proxy_cfg
 from ._base import ToolModule
@@ -308,6 +309,14 @@ def _unwrap_result(
         return to_jsonable_python(result.data)
     texts = [block.text for block in content]
     return "\n".join(texts) if texts else content
+
+
+def _upstream_error_text(result: Any, tool: str) -> str:
+    """The message fastmcp's client would have raised for an ``isError`` result."""
+    content = result.content or []
+    if content and isinstance(content[0], TextContent):
+        return content[0].text
+    return f"Tool '{tool}' returned an error"
 
 
 class McpProxyModule(ToolModule):
@@ -878,7 +887,9 @@ class McpProxyModule(ToolModule):
                 # never sees a spurious failure it would have to retry itself (plan item 4).
                 failed_client = module._persistent_client
                 try:
-                    result = await failed_client.call_tool(upstream_tool_name, arguments=kwargs)
+                    result = await failed_client.call_tool(
+                        upstream_tool_name, arguments=kwargs, raise_on_error=False
+                    )
                 except Exception as exc:
                     if not _is_reconnectable(exc):
                         raise
@@ -892,14 +903,22 @@ class McpProxyModule(ToolModule):
                     # caller already healed it), then retry against the current handle.
                     await module._reconnect_persistent(failed_client)
                     result = await module._persistent_client.call_tool(
-                        upstream_tool_name, arguments=kwargs
+                        upstream_tool_name, arguments=kwargs, raise_on_error=False
                     )
             else:
                 # HTTP: open a connection per call (cheap, stateless). The transport is
                 # built per call so forward_identity's headers are this call's.
                 extra = module._identity_headers() if module._forward_identity else None
                 async with Client(module._transport(extra)) as client:
-                    result = await client.call_tool(upstream_tool_name, arguments=kwargs)
+                    result = await client.call_tool(
+                        upstream_tool_name, arguments=kwargs, raise_on_error=False
+                    )
+            if getattr(result, "is_error", False):
+                # raise_on_error=False on every call above: fastmcp's default raises
+                # ToolError(<upstream text>) here, which left proxy_call before @audited
+                # could run the response filter (code review 39cb4061821cc549). @audited
+                # filters upstream_text and turns it into the agent's tool error.
+                raise UpstreamToolError(_upstream_error_text(result, upstream_tool_name))
             module._record_result_attributes(upstream_tool_name, result)
             return _unwrap_result(
                 result,
