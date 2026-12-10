@@ -202,3 +202,116 @@ def test_upstream_error_url_userinfo_is_redacted() -> None:
     assert result.is_error
     assert password not in result.content[0].text
     assert "postgres://***@db.example.test/main" in result.content[0].text
+
+
+# --- JSON-RPC error responses -------------------------------------------------------------
+#
+# The second form of upstream error text. A JSON-RPC error response to tools/call (invalid
+# params, unknown tool, or a server on another SDK raising a protocol error) is raised by the
+# MCP client session as McpError, not returned as an isError result. An in-process FastMCP
+# upstream converts its own McpError into an isError result, so these tests stand in for the
+# session at the client boundary, which is where a real upstream's error response surfaces.
+
+
+def _jsonrpc_error() -> Exception:
+    from mcp.shared.exceptions import McpError
+    from mcp.types import ErrorData
+
+    return McpError(ErrorData(code=-32602, message=UPSTREAM_TEXT))
+
+
+class _RaisesJsonRpcError:
+    async def call_tool(self, *_a: Any, **_k: Any) -> Any:
+        raise _jsonrpc_error()
+
+    async def __aenter__(self) -> _RaisesJsonRpcError:
+        return self
+
+    async def __aexit__(self, *_exc: Any) -> None:
+        return None
+
+
+def _run_jsonrpc(transport: str, rules: list[dict] | None) -> Any:
+    up = _upstream()  # discovery only: every call goes to _RaisesJsonRpcError
+    with patch("scoped_mcp.modules.mcp_proxy.Client", lambda *_a, **_k: FastMCPClient(up)):
+        mod = _module()
+    configure_audit(response_filter=ResponseFilter(rules, agent_id="test-agent") if rules else None)
+    try:
+        if transport == "http":
+            with patch(
+                "scoped_mcp.modules.mcp_proxy.Client", lambda *_a, **_k: _RaisesJsonRpcError()
+            ):
+                return asyncio.run(_via_broker(mod))
+        if transport == "stdio":
+            mod._persistent_client = _RaisesJsonRpcError()
+            return asyncio.run(_via_broker(mod))
+
+        class _Dead:
+            async def call_tool(self, *_a: Any, **_k: Any) -> Any:
+                raise BrokenPipeError
+
+        async def _reconnect(_failed: Any) -> None:
+            mod._persistent_client = _RaisesJsonRpcError()
+
+        mod._persistent_client = _Dead()
+        with patch.object(mod, "_reconnect_persistent", _reconnect):
+            return asyncio.run(_via_broker(mod))
+    finally:
+        configure_audit(response_filter=None)
+
+
+def test_jsonrpc_error_surfaces_as_mcp_error_from_the_client_session() -> None:
+    """The premise: a genuine JSON-RPC error response reaches the client as McpError."""
+    import anyio
+    from mcp.server.lowlevel import Server
+    from mcp.shared.exceptions import McpError
+    from mcp.shared.memory import create_connected_server_and_client_session
+    from mcp.types import CallToolRequest
+
+    low = Server("low")
+
+    async def _handler(_req: Any) -> Any:
+        raise _jsonrpc_error()
+
+    low.request_handlers[CallToolRequest] = _handler
+
+    async def run() -> None:
+        async with create_connected_server_and_client_session(low) as session:
+            await session.call_tool("fails", {})
+
+    def _leaves(exc: BaseException) -> list[BaseException]:
+        if isinstance(exc, BaseExceptionGroup):
+            return [leaf for e in exc.exceptions for leaf in _leaves(e)]
+        return [exc]
+
+    with pytest.raises(BaseException) as caught:  # the session's task group may wrap it
+        anyio.run(run)
+    errors = [e for e in _leaves(caught.value) if isinstance(e, McpError)]
+    assert errors and "401 Unauthorized" in str(errors[0])
+
+
+@pytest.mark.parametrize("transport", _TRANSPORTS)
+def test_redact_rule_redacts_jsonrpc_error_text(transport: str) -> None:
+    result = _run_jsonrpc(transport, [_REDACT])
+    assert result.is_error
+    text = result.content[0].text
+    assert SECRET not in text
+    assert text == UPSTREAM_TEXT.replace(SECRET, "[REDACTED]")
+
+
+@pytest.mark.parametrize("transport", _TRANSPORTS)
+def test_block_rule_replaces_jsonrpc_error_text(transport: str) -> None:
+    result = _run_jsonrpc(transport, [_BLOCK])
+    assert result.is_error
+    text = result.content[0].text
+    assert "blocked by response filter policy" in text
+    assert SECRET not in text
+
+
+@pytest.mark.parametrize("transport", _TRANSPORTS)
+def test_filter_off_forwards_jsonrpc_error_unchanged(transport: str) -> None:
+    """Control: with no filter the agent still gets the upstream's message, so the tests
+    above can fail."""
+    result = _run_jsonrpc(transport, None)
+    assert result.is_error
+    assert UPSTREAM_TEXT in result.content[0].text
