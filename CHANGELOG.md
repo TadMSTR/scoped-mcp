@@ -14,10 +14,8 @@ proxied upstream errors now go through `response_filters`, and HTTP errors no lo
 the request URL.
 
 ### Security
-- **filesystem: `write_file` could escape the agent root.** A path with `..` after a missing
-  directory (`nx/../../<other-agent>/f`) passed the scope check, because a non-existent tail
-  was reattached to its deepest existing ancestor without collapsing `..`. `write_file`'s
-  `mkdir` then made the escape real, into another agent's root or above `base_path`.
+- **filesystem: `write_file` could write outside the agent root.** The scope check for a
+  path that does not exist yet did not normalise it the way the kernel later does.
   `PrefixScope` now checks `os.path.realpath` of the whole path and returns the path it
   checked (`resolve_checked`), and every filesystem verb acts on that path. The ancestor
   symlink walk raises for a target outside the root instead of returning silently.
@@ -31,14 +29,13 @@ the request URL.
   URL, which is the credential for `discord_webhook` and `slack_webhook`, and holds the topic
   for `ntfy`. `@audited` now reduces httpx errors to the method and status
   (`upstream POST returned HTTP 400 Bad Request`), or the transport error's class, for every
-  module. Any other tool error has known secret values redacted by the same by-value pass the
-  log sinks use. `mask_error_details` stays off, so validation and scope errors still read
-  as before.
-- **influxdb: Flux `${...}` in filter values was evaluated.** String values were rendered
-  with `json.dumps`, which leaves `${` alone, so a filter value could run a Flux expression
-  with the module's token. Strings, bucket and measurement names are now rendered as Flux
-  string literals per the Flux spec (`\${` escaped, `\xHH` for control characters, UTF-8
-  instead of `\u` escapes, which Flux rejected).
+  module. Any other tool error has known secret values and URL userinfo redacted, by the
+  same passes the log sinks use. `mask_error_details` stays off, so validation and scope
+  errors still read as before.
+- **influxdb: filter values were not escaped for Flux string interpolation.** String values
+  were rendered with `json.dumps`, a JSON escaper, not a Flux one. Strings, bucket and
+  measurement names are now rendered as Flux string literals per the Flux spec (`\xHH` for
+  control characters, UTF-8 instead of `\u` escapes, which Flux rejected).
 
 ### Tests
 - A test now pins that `_run_serve` passes the middleware stack it built, HITL included, to

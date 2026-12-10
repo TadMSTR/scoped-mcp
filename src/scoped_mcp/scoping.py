@@ -70,9 +70,8 @@ class PrefixScope(ScopeStrategy):
         ``os.path.realpath`` resolves every symlink in the existing prefix, dangling
         ones included, and collapses each ``..`` after the link before it is
         resolved, so a non-existent tail cannot hide one. The old walk reattached
-        the tail to the deepest existing ancestor without collapsing ``..``:
-        ``nx/../../<other>`` stayed lexically under the root, passed, and a later
-        ``mkdir`` made the escape real (code review 80f5d7bd8533d688).
+        the tail to the deepest existing ancestor and checked it lexically, which
+        the kernel does not (code review 80f5d7bd8533d688).
 
         The returned path is the one that was checked. Acting on the raw ``value``
         instead would let the kernel resolve ``..`` differently once a missing
@@ -104,8 +103,8 @@ class PrefixScope(ScopeStrategy):
         non-existent-tail case where the single ``resolve`` call would not
         traverse them.
 
-        A target outside ``agent_root`` raises. It used to return silently, which
-        is how ``nx/../../<other>`` passed this check as well (80f5d7bd8533d688).
+        A target outside ``agent_root`` raises. It used to return silently
+        (80f5d7bd8533d688).
         """
         try:
             relative = abs_target.relative_to(agent_root)

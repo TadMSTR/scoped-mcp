@@ -55,12 +55,11 @@ def _flux_string(value: str) -> str:
     """Render ``value`` as a Flux string literal that evaluates to exactly ``value``.
 
     Flux spec, "String literals" (https://docs.influxdata.com/flux/v0/spec/lexical-elements/):
-    the escapes are ``\\n \\r \\t \\" \\\\ \\${`` plus ``\\xHH`` bytes, and ``${expr}``
-    inside a string is evaluated. json.dumps left ``${`` live, so a filter value could run
-    a Flux expression (code review e8b8299c9a60530a), and it emitted ``\\u`` escapes, which
-    Flux does not have (d628d9846440e453). One pass, character by character, so an escape
-    never gets re-escaped. Other control characters become ``\\xHH``; non-ASCII stays as
-    UTF-8.
+    the escapes are ``\\n \\r \\t \\" \\\\ \\${`` plus ``\\xHH`` bytes. json.dumps is a
+    JSON escaper, not a Flux one (code review e8b8299c9a60530a), and it emitted ``\\u``
+    escapes, which Flux does not have (d628d9846440e453). One pass, character by
+    character, so an escape never gets re-escaped. Other control characters become
+    ``\\xHH``; non-ASCII stays as UTF-8.
     """
     try:
         value.encode("utf-8")
