@@ -109,7 +109,7 @@ def test_prefix_scope_symlink_ancestor_with_nonexistent_tail(
 def test_prefix_scope_dangling_symlink_ancestor_is_caught(
     tmp_base: Path, agent_ctx: AgentContext
 ) -> None:
-    """M8 (vikunja#1219). Writing to ``pending/payload.txt`` would create
+    """M8. Writing to ``pending/payload.txt`` would create
     ``outside/not-yet/payload.txt``.
 
     Only the ancestor walk caught this while the first check reattached a missing
