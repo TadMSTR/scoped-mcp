@@ -2,11 +2,30 @@
 
 from __future__ import annotations
 
+import os
 import socket
 
 import pytest
 
 from scoped_mcp.identity import AgentContext
+
+
+@pytest.fixture(autouse=True)
+def _no_real_ops_alert_sink(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Clear every SCOPED_MCP_ALERT_* variable before each test.
+
+    ops_alert reads its sink config fresh from os.environ on every send, so any test that
+    reaches send_ops_alert (a degraded module init, a staleness transition) posted a real
+    alert whenever the environment carried the variables. Every headless agent session
+    does: one full run sent 11 alerts to the live sink (vikunja#1685). vikunja#604 fixed
+    this for test_ops_alert.py only; this covers the whole suite.
+
+    Matched by prefix at fixture time, not a fixed list, so a sink added later is covered
+    without an edit here. Tests that need a sink set one with monkeypatch.setenv, which
+    runs after this.
+    """
+    for name in [n for n in os.environ if n.startswith("SCOPED_MCP_ALERT_")]:
+        monkeypatch.delenv(name, raising=False)
 
 
 @pytest.fixture(autouse=True)

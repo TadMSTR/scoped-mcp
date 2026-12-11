@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Tests
+- The test suite no longer sends real ops alerts. An autouse fixture in `tests/conftest.py`
+  clears every `SCOPED_MCP_ALERT_*` variable before each test, so a run in an environment
+  that exports them (an agent session, an operator shell) reaches no Matrix or ntfy sink.
+  Before this, a full run sent 11 alerts (vikunja#1685).
+
 ## [1.22.2] — 2026-12-10
 
 Security release. Fixes from a code review of 1.22.1. Two of them change what agents see:
