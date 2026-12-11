@@ -608,6 +608,14 @@ upstream returning `[image, text]` delivered only the text. Every path goes thro
 `response_filters`; see [Response filtering](#optional-guardrails) for what that covers
 on content blocks.
 
+**Error results** (v1.22.2) — the proxy calls its upstream with `raise_on_error=False`,
+so an upstream `isError` result goes through `response_filters` (redact, block or warn)
+like a success result, then reaches the agent as a tool error. A JSON-RPC error response
+to the call (invalid params, unknown tool, a protocol error), which the client raises
+rather than returns, takes the same path. Before v1.22.2 an upstream error result became
+an exception before the filter ran, and its text reached the agent unfiltered. The audit
+record is still `tool_error` with the class name only (`UpstreamToolError`).
+
 ### Infrastructure
 
 | Module | Scope | Read tools | Write tools |
@@ -816,6 +824,15 @@ audit logging. To back that up:
   green. Each now fails it. Constant-time compares are pinned structurally, since
   a behavioural test can't see timing. The secret-name match in that guard is a
   heuristic, not a proof. See CHANGELOG 1.19.1.
+- **Tool error text** (v1.22.2): every tool error is screened before FastMCP sends its
+  text to the agent, for every module. An httpx error is reduced to the method and
+  status (`upstream POST returned HTTP 400 Bad Request`), or the transport error's
+  class, so a request URL never reaches the agent; for `discord_webhook` and
+  `slack_webhook` that URL is the credential, and for `ntfy` it holds the topic. Any
+  other tool error keeps its text with known secret values and URL userinfo redacted,
+  by the same passes the log sinks use. `mask_error_details` stays off, so validation
+  and scope errors still read as before. Upstream error results from `mcp_proxy` also
+  go through `response_filters` when configured (see [Response filtering](#optional-guardrails)).
 
 ### Optional guardrails
 
@@ -1010,6 +1027,10 @@ guarantees. All are off by default; enable per-agent in the manifest:
     re-validated into its MCP type after filtering; if redaction leaves a block that no
     longer validates (a URI redacted whole, say), the response is blocked rather than
     forwarded unfiltered.
+  - **Upstream errors** (v1.22.2). An `mcp_proxy` upstream's `isError` result, or a
+    JSON-RPC error response to the call, is filtered like a success result and then
+    reaches the agent as a tool error. A `block` match replaces the upstream text
+    entirely.
   - **What is never rewritten.** Image/audio `data` and resource `blob`s are taken out of
     the string pass, so a pattern can never corrupt base64.
   - **Text-typed blobs.** An embedded blob whose `mimeType` is `text/*`, JSON, XML,
