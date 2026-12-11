@@ -65,8 +65,31 @@ async def test_send_ops_alert_does_not_touch_the_network(
     assert constructed == []
 
 
-def test_alert_env_names_share_the_prefix() -> None:
-    # The fixture clears by prefix. A sink variable outside it would escape.
-    names = [v for k, v in vars(ops_alert).items() if k.endswith("_ENV") and isinstance(v, str)]
-    assert names
-    assert all(n.startswith(ALERT_ENV_PREFIX) for n in names)
+async def test_every_variable_ops_alert_reads_has_the_prefix(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The fixture clears by prefix, so a sink read under any other name would escape it.
+    # Record what a send actually reads rather than trusting the module's naming, so a
+    # new sink is caught however its variable is spelled or looked up.
+    reads: list[str] = []
+
+    class _RecordingEnviron(dict):
+        def get(self, key, default=None):
+            reads.append(key)
+            return super().get(key, default)
+
+        def __getitem__(self, key):
+            reads.append(key)
+            return super().__getitem__(key)
+
+        def __contains__(self, key):
+            reads.append(key)
+            return super().__contains__(key)
+
+    monkeypatch.setattr(ops_alert.os, "environ", _RecordingEnviron(os.environ))
+
+    alerting_configured()
+    await send_ops_alert("x", {})
+
+    assert reads
+    assert [k for k in reads if not k.startswith(ALERT_ENV_PREFIX)] == []
