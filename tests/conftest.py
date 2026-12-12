@@ -13,7 +13,13 @@ from scoped_mcp.identity import AgentContext
 # Variables that point the code at a live outbound sink. Prefixes are matched at fixture
 # time, so a sink added later in the same family is covered without an edit here.
 OUTBOUND_ENV_PREFIXES = ("SCOPED_MCP_ALERT_", "OTEL_EXPORTER_OTLP_")
-OUTBOUND_ENV_NAMES = ("AGENT_REGISTRY_DSN",)
+OUTBOUND_ENV_NAMES = (
+    "AGENT_REGISTRY_DSN",
+    "MATRIX_HOMESERVER",
+    "MATRIX_ACCESS_TOKEN",
+    "VAULT_ROLE_ID",
+    "VAULT_SECRET_ID",
+)
 
 
 @pytest.fixture(autouse=True)
@@ -28,8 +34,10 @@ def _no_real_outbound_sink(monkeypatch: pytest.MonkeyPatch) -> None:
 
     The same holds for AGENT_REGISTRY_DSN (the HITL tests opened a pool to the live agent
     registry and issued approval writes) and the OTLP exporter (test spans to the live
-    collector). The registry pool is a process-wide singleton, so it is reset as well: a
-    pool built before the variable was cleared would otherwise be reused.
+    collector), and for the HITL Matrix notifier and the Vault AppRole login, which no test
+    reaches today but which read the same way. The registry pool is a process-wide
+    singleton, so it is reset as well: a pool built before the variable was cleared would
+    otherwise be reused.
 
     Tests that need a sink set one with monkeypatch.setenv, which runs after this.
     """

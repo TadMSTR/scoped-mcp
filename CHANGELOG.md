@@ -12,7 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   clears every `SCOPED_MCP_ALERT_*` variable before each test, so a run in an environment
   that exports them (an agent session, an operator shell) reaches no Matrix or ntfy sink.
   Before this, a full run sent 11 alerts (vikunja#1685).
-- The same fixture clears `AGENT_REGISTRY_DSN` and `OTEL_EXPORTER_OTLP_*` and resets the
+- The same fixture clears `AGENT_REGISTRY_DSN`, `OTEL_EXPORTER_OTLP_*`, `MATRIX_HOMESERVER`,
+  `MATRIX_ACCESS_TOKEN`, `VAULT_ROLE_ID` and `VAULT_SECRET_ID`, and resets the
   process-wide registry pool, so the HITL tests no longer open a pool to (and write approval
   rows into) a live agent registry, and the suite exports no spans to a live collector.
 

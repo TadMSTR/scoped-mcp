@@ -2,8 +2,8 @@
 
 Regression test for the conftest fixture _no_real_outbound_sink (vikunja#1685): a full
 run in an environment with SCOPED_MCP_ALERT_* set sent 11 real alerts. The same fixture
-keeps the HITL tests off the live agent registry (AGENT_REGISTRY_DSN) and the suite's
-spans off the live OTLP collector.
+keeps the HITL tests off the live agent registry (AGENT_REGISTRY_DSN), the suite's spans
+off the live OTLP collector, and clears the HITL Matrix notifier and Vault AppRole config.
 """
 
 from __future__ import annotations
@@ -31,6 +31,10 @@ _LEAKED_ENV = {
     "AGENT_REGISTRY_DSN": "postgresql://leak:leak@127.0.0.1:9/leak",
     "OTEL_EXPORTER_OTLP_ENDPOINT": "http://127.0.0.1:9",
     "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT": "http://127.0.0.1:9/v1/traces",
+    "MATRIX_HOMESERVER": "http://127.0.0.1:9",
+    "MATRIX_ACCESS_TOKEN": "leak-token",
+    "VAULT_ROLE_ID": "leak-role",
+    "VAULT_SECRET_ID": "leak-secret",
 }
 
 # Stands in for a registry pool a test built before the variable was cleared.
