@@ -2,11 +2,50 @@
 
 from __future__ import annotations
 
+import os
 import socket
 
 import pytest
 
+from scoped_mcp import registry_db
 from scoped_mcp.identity import AgentContext
+
+# Variables that point the code at a live outbound sink. Prefixes are matched at fixture
+# time, so a sink added later in the same family is covered without an edit here.
+OUTBOUND_ENV_PREFIXES = ("SCOPED_MCP_ALERT_", "OTEL_EXPORTER_OTLP_")
+OUTBOUND_ENV_NAMES = (
+    "AGENT_REGISTRY_DSN",
+    "MATRIX_HOMESERVER",
+    "MATRIX_ACCESS_TOKEN",
+    "VAULT_ROLE_ID",
+    "VAULT_SECRET_ID",
+)
+
+
+@pytest.fixture(autouse=True)
+def _no_real_outbound_sink(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Clear every variable that configures a live outbound sink before each test.
+
+    ops_alert reads its sink config fresh from os.environ on every send, so any test that
+    reaches send_ops_alert (a degraded module init, a staleness transition) posted a real
+    alert whenever the environment carried the variables. Every headless agent session
+    does: one full run sent 11 alerts to the live sink (vikunja#1685). vikunja#604 fixed
+    this for test_ops_alert.py only; this covers the whole suite.
+
+    The same holds for AGENT_REGISTRY_DSN (the HITL tests opened a pool to the live agent
+    registry and issued approval writes) and the OTLP exporter (test spans to the live
+    collector), and for the HITL Matrix notifier and the Vault AppRole login, which no test
+    reaches today but which read the same way. The registry pool is a process-wide
+    singleton, so it is reset as well: a pool built before the variable was cleared would
+    otherwise be reused.
+
+    Tests that need a sink set one with monkeypatch.setenv, which runs after this.
+    """
+    for name in list(os.environ):
+        if name.startswith(OUTBOUND_ENV_PREFIXES) or name in OUTBOUND_ENV_NAMES:
+            monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(registry_db, "_registry", None)
+    monkeypatch.setattr(registry_db, "_init_lock", None)
 
 
 @pytest.fixture(autouse=True)

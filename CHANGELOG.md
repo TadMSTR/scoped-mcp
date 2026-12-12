@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Tests
+- The test suite no longer sends real ops alerts. An autouse fixture in `tests/conftest.py`
+  clears every `SCOPED_MCP_ALERT_*` variable before each test, so a run in an environment
+  that exports them (an agent session, an operator shell) reaches no Matrix or ntfy sink.
+  Before this, a full run sent 11 alerts (vikunja#1685).
+- The same fixture clears `AGENT_REGISTRY_DSN`, `OTEL_EXPORTER_OTLP_*`, `MATRIX_HOMESERVER`,
+  `MATRIX_ACCESS_TOKEN`, `VAULT_ROLE_ID` and `VAULT_SECRET_ID`, and resets the
+  process-wide registry pool, so the HITL tests no longer open a pool to (and write approval
+  rows into) a live agent registry, and the suite exports no spans to a live collector.
+
 ## [1.22.2] — 2026-12-10
 
 Security release. Fixes from a code review of 1.22.1. Two of them change what agents see:
