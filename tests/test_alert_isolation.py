@@ -8,7 +8,9 @@ off the live OTLP collector, and clears the HITL Matrix notifier and Vault AppRo
 
 from __future__ import annotations
 
+import ctypes
 import os
+import posix
 import types
 from collections.abc import Mapping, MutableMapping
 
@@ -112,12 +114,13 @@ class _RecordingEnviron(MutableMapping):
     all go through __getitem__ or __iter__, so none of them bypasses the record.
     """
 
-    def __init__(self, data: Mapping[str, str]) -> None:
+    def __init__(self, data: Mapping) -> None:
         self._data = dict(data)
         self.reads: list[str] = []
 
-    def __getitem__(self, key: str) -> str:
-        self.reads.append(key)
+    def __getitem__(self, key):
+        # os.environb keys are bytes; record them as text so one prefix check covers both.
+        self.reads.append(key.decode() if isinstance(key, bytes) else key)
         return self._data[key]
 
     def __iter__(self):
@@ -139,9 +142,26 @@ class _RecordingEnviron(MutableMapping):
         return dict(self._data)
 
 
+# Reads the swap of os.environ and os.environb cannot see: posix.environ is a separate
+# startup snapshot, and ctypes can call the C getenv directly. A module that binds either
+# module, or any of the three mappings or a method bound to one, is flagged instead.
+_UNSWAPPABLE_MODULES = (posix, ctypes)
+
+
 def _environ_bindings(module: object) -> list[str]:
-    """Module globals bound to os.environ, under any name: they would not see a swap."""
-    return [n for n, v in vars(module).items() if v is os.environ]
+    """Module globals that would read the environment without going through the swap.
+
+    Catches an aliased mapping (``from os import environ as _env``), a method bound to one
+    at import (``_get = os.environ.get``), and the posix and ctypes modules.
+    """
+    mappings = (os.environ, os.environb, posix.environ)
+
+    def _reads_around_swap(v: object) -> bool:
+        if any(v is m for m in mappings) or any(v is m for m in _UNSWAPPABLE_MODULES):
+            return True
+        return any(getattr(v, "__self__", None) is m for m in mappings)
+
+    return [n for n, v in vars(module).items() if _reads_around_swap(v)]
 
 
 # Controls: every read shape the recorder claims to see, each reading a name without the
@@ -168,11 +188,42 @@ def test_recorder_sees_every_read_shape(shape: str, monkeypatch: pytest.MonkeyPa
     assert [k for k in recorder.reads if not k.startswith(ALERT_ENV_PREFIX)] != []
 
 
-def test_binding_check_catches_an_aliased_import() -> None:
-    module = types.ModuleType("aliased")
-    exec("from os import environ as _env", module.__dict__)
+def test_recorder_sees_an_environb_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    recorder = _RecordingEnviron({b"OTHER_SINK_URL": b"x"})
+    monkeypatch.setattr(os, "environb", recorder)
 
-    assert _environ_bindings(module) == ["_env"]
+    os.environb.get(b"OTHER_SINK_URL")
+
+    assert recorder.reads == ["OTHER_SINK_URL"]
+
+
+# Controls: every binding the check claims to catch, each in a throwaway module.
+_BINDING_SHAPES = {
+    "aliased environ": "from os import environ as _env",
+    "aliased environb": "from os import environb as _env",
+    "bound get": "import os\n_env = os.environ.get",
+    "bound environb get": "import os\n_env = os.environb.get",
+    "posix environ": "from posix import environ as _env",
+    "posix module": "import posix as _env",
+    "ctypes module": "import ctypes as _env",
+}
+
+
+@pytest.mark.parametrize("shape", sorted(_BINDING_SHAPES))
+def test_binding_check_catches_each_shape(shape: str) -> None:
+    module = types.ModuleType("aliased")
+    exec(_BINDING_SHAPES[shape], module.__dict__)
+
+    assert "_env" in _environ_bindings(module)
+
+
+def test_binding_check_ignores_the_os_module_and_getenv() -> None:
+    # Deliberately not flagged: os itself and os.getenv look environ up on the os module
+    # at call time, so the swap sees them (the prefix test fails on a non-prefixed read).
+    module = types.ModuleType("plain")
+    exec("import os\nimport os as _os\nfrom os import getenv as _getenv", module.__dict__)
+
+    assert _environ_bindings(module) == []
     assert _environ_bindings(ops_alert) == []
 
 
@@ -185,10 +236,13 @@ async def test_every_variable_ops_alert_reads_has_the_prefix(
     assert _environ_bindings(ops_alert) == []
 
     recorder = _RecordingEnviron(os.environ)
+    recorder_b = _RecordingEnviron(os.environb)
     monkeypatch.setattr(ops_alert.os, "environ", recorder)
+    monkeypatch.setattr(ops_alert.os, "environb", recorder_b)
 
     alerting_configured()
     await send_ops_alert("x", {})
 
+    reads = recorder.reads + recorder_b.reads
     assert recorder.reads
-    assert [k for k in recorder.reads if not k.startswith(ALERT_ENV_PREFIX)] == []
+    assert [k for k in reads if not k.startswith(ALERT_ENV_PREFIX)] == []
