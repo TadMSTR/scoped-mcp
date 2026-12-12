@@ -1,22 +1,25 @@
-"""The suite never reaches a real ops-alert sink, whatever the environment carries.
+"""The suite never reaches a real outbound sink, whatever the environment carries.
 
-Regression test for the conftest fixture _no_real_ops_alert_sink (vikunja#1685): a full
-run in an environment with SCOPED_MCP_ALERT_* set sent 11 real alerts.
+Regression test for the conftest fixture _no_real_outbound_sink (vikunja#1685): a full
+run in an environment with SCOPED_MCP_ALERT_* set sent 11 real alerts. The same fixture
+keeps the HITL tests off the live agent registry (AGENT_REGISTRY_DSN) and the suite's
+spans off the live OTLP collector.
 """
 
 from __future__ import annotations
 
 import os
+from collections.abc import MutableMapping
 
 import httpx
 import pytest
 
-from scoped_mcp import ops_alert
+from scoped_mcp import ops_alert, registry_db
 from scoped_mcp.ops_alert import alerting_configured, send_ops_alert
 
 ALERT_ENV_PREFIX = "SCOPED_MCP_ALERT_"
 
-# A live-looking config for both sinks, plus a name no sink reads yet: the fixture must
+# A live-looking config for every sink, plus a name no sink reads yet: the fixture must
 # clear by prefix, not by a list of the sinks that exist today.
 _LEAKED_ENV = {
     "SCOPED_MCP_ALERT_NTFY_URL": "http://127.0.0.1:9/leak",
@@ -25,12 +28,18 @@ _LEAKED_ENV = {
     "SCOPED_MCP_ALERT_MATRIX_TOKEN": "leak-token",
     "SCOPED_MCP_ALERT_MATRIX_ROOM": "!leak:example.com",
     "SCOPED_MCP_ALERT_FUTURE_SINK_URL": "http://127.0.0.1:9/future",
+    "AGENT_REGISTRY_DSN": "postgresql://leak:leak@127.0.0.1:9/leak",
+    "OTEL_EXPORTER_OTLP_ENDPOINT": "http://127.0.0.1:9",
+    "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT": "http://127.0.0.1:9/v1/traces",
 }
+
+# Stands in for a registry pool a test built before the variable was cleared.
+_LEAKED_REGISTRY = object()
 
 
 @pytest.fixture(scope="module", autouse=True)
-def _leaked_alert_env():
-    """Set the alert variables before the function-scoped autouse fixture runs.
+def _leaked_outbound_env():
+    """Set the sink variables before the function-scoped autouse fixture runs.
 
     Module scope is set up before any function-scoped fixture, so this stands in for an
     operator shell or agent session that exported the variables before pytest started.
@@ -38,11 +47,12 @@ def _leaked_alert_env():
     with pytest.MonkeyPatch.context() as mp:
         for name, value in _LEAKED_ENV.items():
             mp.setenv(name, value)
+        mp.setattr(registry_db, "_registry", _LEAKED_REGISTRY)
         yield
 
 
-def test_no_alert_variable_is_visible_to_a_test() -> None:
-    leaked = sorted(n for n in os.environ if n.startswith(ALERT_ENV_PREFIX))
+def test_no_sink_variable_is_visible_to_a_test() -> None:
+    leaked = sorted(n for n in _LEAKED_ENV if n in os.environ)
     assert leaked == []
     assert alerting_configured() is False
 
@@ -65,26 +75,68 @@ async def test_send_ops_alert_does_not_touch_the_network(
     assert constructed == []
 
 
+async def test_registry_is_disabled_and_builds_no_pool(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The singleton is reset, so a pool from an earlier test is not reused ...
+    assert registry_db._registry is None
+
+    built: list[str] = []
+
+    async def _recording_build_pool(dsn: str) -> None:
+        built.append(dsn)
+        raise AssertionError("registry_db built a pool")
+
+    monkeypatch.setattr(registry_db, "_build_pool", _recording_build_pool)
+
+    # ... and a fresh one sees no DSN, so it never connects.
+    registry = await registry_db.get_registry()
+    assert registry.enabled is False
+    assert built == []
+
+
 async def test_every_variable_ops_alert_reads_has_the_prefix(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # The fixture clears by prefix, so a sink read under any other name would escape it.
     # Record what a send actually reads rather than trusting the module's naming, so a
-    # new sink is caught however its variable is spelled or looked up.
+    # new sink is caught however its variable is spelled or looked up. A read of the
+    # whole environment (iteration, keys/items/values, dict(...), copy()) is recorded as
+    # one that fails the check: it can reach any name.
+    whole_environ = "<whole os.environ>"
     reads: list[str] = []
 
-    class _RecordingEnviron(dict):
-        def get(self, key, default=None):
-            reads.append(key)
-            return super().get(key, default)
+    class _RecordingEnviron(MutableMapping):
+        # A Mapping, not a dict subclass: get, __contains__, keys, items, values and
+        # dict(...) all go through __getitem__ or __iter__, so none of them bypasses
+        # the record.
+        def __init__(self, data: dict[str, str]) -> None:
+            self._data = dict(data)
 
-        def __getitem__(self, key):
+        def __getitem__(self, key: str) -> str:
             reads.append(key)
-            return super().__getitem__(key)
+            return self._data[key]
 
-        def __contains__(self, key):
-            reads.append(key)
-            return super().__contains__(key)
+        def __iter__(self):
+            reads.append(whole_environ)
+            return iter(self._data)
+
+        def __len__(self) -> int:
+            reads.append(whole_environ)
+            return len(self._data)
+
+        def __setitem__(self, key: str, value: str) -> None:
+            self._data[key] = value
+
+        def __delitem__(self, key: str) -> None:
+            del self._data[key]
+
+        def copy(self) -> dict[str, str]:
+            reads.append(whole_environ)
+            return dict(self._data)
+
+    # A name bound by `from os import environ` would not see the swap below.
+    assert getattr(ops_alert, "environ", None) is not os.environ
 
     monkeypatch.setattr(ops_alert.os, "environ", _RecordingEnviron(os.environ))
 

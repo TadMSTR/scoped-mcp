@@ -1,7 +1,7 @@
 """Tests for the transport-agnostic HITL approval endpoint logic.
 
 Uses InProcessBackend so no Dragonfly/Postgres is required. The registry audit
-writes are no-ops here (AGENT_REGISTRY_DSN unset => disabled DAL).
+writes are no-ops here: conftest clears AGENT_REGISTRY_DSN, so the DAL is disabled.
 """
 
 from __future__ import annotations
