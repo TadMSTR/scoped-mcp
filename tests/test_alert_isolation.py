@@ -139,8 +139,9 @@ async def test_every_variable_ops_alert_reads_has_the_prefix(
             reads.append(whole_environ)
             return dict(self._data)
 
-    # A name bound by `from os import environ` would not see the swap below.
-    assert getattr(ops_alert, "environ", None) is not os.environ
+    # A module global bound to os.environ (`from os import environ`, under any alias)
+    # would not see the swap below.
+    assert [n for n, v in vars(ops_alert).items() if v is os.environ] == []
 
     monkeypatch.setattr(ops_alert.os, "environ", _RecordingEnviron(os.environ))
 
