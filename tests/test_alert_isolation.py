@@ -143,8 +143,11 @@ class _RecordingEnviron(MutableMapping):
 
 
 # Reads the swap of os.environ and os.environb cannot see: posix.environ is a separate
-# startup snapshot, and ctypes can call the C getenv directly. A module that binds either
-# module, or any of the three mappings or a method bound to one, is flagged instead.
+# startup snapshot, and ctypes can call the C getenv directly. A module global bound to
+# either module, to one of the three mappings or to a method of one is flagged instead.
+# Not covered, by the swap or by this check: a mapping held somewhere other than a module
+# global (a default argument, a class attribute), a private attribute of the mapping
+# (os.environ._data), a sys.modules lookup, and a read of /proc/self/environ.
 _UNSWAPPABLE_MODULES = (posix, ctypes)
 
 
@@ -232,7 +235,8 @@ async def test_every_variable_ops_alert_reads_has_the_prefix(
 ) -> None:
     # The fixture clears by prefix, so a sink read under any other name would escape it.
     # Record what a send actually reads rather than trusting the module's naming, so a
-    # new sink is caught however its variable is spelled or looked up.
+    # new sink read through os.environ, os.environb or os.getenv fails here whatever its
+    # name. The read shapes outside this guard are listed above _UNSWAPPABLE_MODULES.
     assert _environ_bindings(ops_alert) == []
 
     recorder = _RecordingEnviron(os.environ)
