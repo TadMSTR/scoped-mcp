@@ -9,7 +9,8 @@ off the live OTLP collector, and clears the HITL Matrix notifier and Vault AppRo
 from __future__ import annotations
 
 import os
-from collections.abc import MutableMapping
+import types
+from collections.abc import Mapping, MutableMapping
 
 import httpx
 import pytest
@@ -99,54 +100,95 @@ async def test_registry_is_disabled_and_builds_no_pool(
     assert built == []
 
 
+# A read of the whole environment can reach any name, so it is recorded as one that
+# fails the prefix check.
+WHOLE_ENVIRON = "<whole os.environ>"
+
+
+class _RecordingEnviron(MutableMapping):
+    """An os.environ stand-in that records every key read from it.
+
+    A Mapping, not a dict subclass: get, __contains__, keys, items, values and dict(...)
+    all go through __getitem__ or __iter__, so none of them bypasses the record.
+    """
+
+    def __init__(self, data: Mapping[str, str]) -> None:
+        self._data = dict(data)
+        self.reads: list[str] = []
+
+    def __getitem__(self, key: str) -> str:
+        self.reads.append(key)
+        return self._data[key]
+
+    def __iter__(self):
+        self.reads.append(WHOLE_ENVIRON)
+        return iter(self._data)
+
+    def __len__(self) -> int:
+        self.reads.append(WHOLE_ENVIRON)
+        return len(self._data)
+
+    def __setitem__(self, key: str, value: str) -> None:
+        self._data[key] = value
+
+    def __delitem__(self, key: str) -> None:
+        del self._data[key]
+
+    def copy(self) -> dict[str, str]:
+        self.reads.append(WHOLE_ENVIRON)
+        return dict(self._data)
+
+
+def _environ_bindings(module: object) -> list[str]:
+    """Module globals bound to os.environ, under any name: they would not see a swap."""
+    return [n for n, v in vars(module).items() if v is os.environ]
+
+
+# Controls: every read shape the recorder claims to see, each reading a name without the
+# prefix, so a recorder that missed one would let the prefix check pass on it.
+_READ_SHAPES = {
+    "get": lambda env: env.get("OTHER_SINK_URL"),
+    "subscript": lambda env: env["OTHER_SINK_URL"],
+    "membership": lambda env: "OTHER_SINK_URL" in env,
+    "getenv": lambda env: os.getenv("OTHER_SINK_URL"),
+    "iteration": lambda env: [k for k in env if k == "OTHER_SINK_URL"],
+    "items": lambda env: dict(env.items()).get("OTHER_SINK_URL"),
+    "dict": lambda env: dict(env).get("OTHER_SINK_URL"),
+    "copy": lambda env: env.copy().get("OTHER_SINK_URL"),
+}
+
+
+@pytest.mark.parametrize("shape", sorted(_READ_SHAPES))
+def test_recorder_sees_every_read_shape(shape: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    recorder = _RecordingEnviron({"OTHER_SINK_URL": "x"})
+    monkeypatch.setattr(os, "environ", recorder)
+
+    _READ_SHAPES[shape](os.environ)
+
+    assert [k for k in recorder.reads if not k.startswith(ALERT_ENV_PREFIX)] != []
+
+
+def test_binding_check_catches_an_aliased_import() -> None:
+    module = types.ModuleType("aliased")
+    exec("from os import environ as _env", module.__dict__)
+
+    assert _environ_bindings(module) == ["_env"]
+    assert _environ_bindings(ops_alert) == []
+
+
 async def test_every_variable_ops_alert_reads_has_the_prefix(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # The fixture clears by prefix, so a sink read under any other name would escape it.
     # Record what a send actually reads rather than trusting the module's naming, so a
-    # new sink is caught however its variable is spelled or looked up. A read of the
-    # whole environment (iteration, keys/items/values, dict(...), copy()) is recorded as
-    # one that fails the check: it can reach any name.
-    whole_environ = "<whole os.environ>"
-    reads: list[str] = []
+    # new sink is caught however its variable is spelled or looked up.
+    assert _environ_bindings(ops_alert) == []
 
-    class _RecordingEnviron(MutableMapping):
-        # A Mapping, not a dict subclass: get, __contains__, keys, items, values and
-        # dict(...) all go through __getitem__ or __iter__, so none of them bypasses
-        # the record.
-        def __init__(self, data: dict[str, str]) -> None:
-            self._data = dict(data)
-
-        def __getitem__(self, key: str) -> str:
-            reads.append(key)
-            return self._data[key]
-
-        def __iter__(self):
-            reads.append(whole_environ)
-            return iter(self._data)
-
-        def __len__(self) -> int:
-            reads.append(whole_environ)
-            return len(self._data)
-
-        def __setitem__(self, key: str, value: str) -> None:
-            self._data[key] = value
-
-        def __delitem__(self, key: str) -> None:
-            del self._data[key]
-
-        def copy(self) -> dict[str, str]:
-            reads.append(whole_environ)
-            return dict(self._data)
-
-    # A module global bound to os.environ (`from os import environ`, under any alias)
-    # would not see the swap below.
-    assert [n for n, v in vars(ops_alert).items() if v is os.environ] == []
-
-    monkeypatch.setattr(ops_alert.os, "environ", _RecordingEnviron(os.environ))
+    recorder = _RecordingEnviron(os.environ)
+    monkeypatch.setattr(ops_alert.os, "environ", recorder)
 
     alerting_configured()
     await send_ops_alert("x", {})
 
-    assert reads
-    assert [k for k in reads if not k.startswith(ALERT_ENV_PREFIX)] == []
+    assert recorder.reads
+    assert [k for k in recorder.reads if not k.startswith(ALERT_ENV_PREFIX)] == []
