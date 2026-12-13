@@ -397,7 +397,7 @@ async def test_url_query_strings_never_reach_status(agent_ctx: AgentContext) -> 
         server = build_server(agent_ctx, _manifest())
     error = (await _status(server))["modules"]["mod"]["error"]
     assert query_token not in error
-    assert "https://api.test/v1/items?<query removed>#frag" in error
+    assert "https://api.test/v1/items?<query removed>'" in error
     assert "403 Forbidden" in error
 
 
@@ -465,13 +465,25 @@ async def test_failed_import_url_query_never_reaches_status(
     ("text", "expected"),
     [
         ("x?https://h.test/x?k=v", "x?https://h.test/x?<query removed>"),
-        ("/cb?next=https://h.test/x?k=v#f", "/cb?next=https://h.test/x?<query removed>#f"),
+        ("/cb?next=https://h.test/x?k=v#f", "/cb?next=https://h.test/x?<query removed>"),
     ],
 )
 def test_url_query_after_an_earlier_question_mark_is_stripped(text: str, expected: str) -> None:
     from scoped_mcp.registry import _screen_status_text
 
     assert _screen_status_text(text, "test-agent") == expected
+
+
+@pytest.mark.parametrize("joiner", [",", ";", "|"])
+def test_url_query_after_a_fragment_is_stripped(joiner: str) -> None:
+    """Two URLs joined without whitespace are one run: a fragment must not end the stripping."""
+    from scoped_mcp.registry import _screen_status_text
+
+    query_token = "q" + "uerytoken-4242"
+    text = f"chain https://a.test/x?k=1#top{joiner}https://b.test/y?api_key={query_token}"
+    screened = _screen_status_text(text, "test-agent")
+    assert query_token not in screened
+    assert screened == "chain https://a.test/x?<query removed>"
 
 
 def test_url_query_stripping_keeps_text_without_a_url_query() -> None:

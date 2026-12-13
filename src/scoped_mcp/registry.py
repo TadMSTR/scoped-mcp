@@ -206,7 +206,10 @@ _URL_TOKEN_RE = re.compile(r"[^\s'\"]+")
 
 
 def _strip_url_query(match: re.Match[str]) -> str:
-    """One run of text with any URL query removed, up to a fragment. Tokens ride in queries.
+    """One run of text with everything from its first URL query on removed. Tokens ride in queries.
+
+    The fragment goes too, and so does anything after it: a run ends only at whitespace or a
+    quote, so a second URL joined by "," or ";" is in the same run, query and all.
 
     Not one regex over the whole text: anchoring a URL there backtracks over each run of
     scheme characters, which is quadratic in the length of upstream error text.
@@ -219,9 +222,7 @@ def _strip_url_query(match: re.Match[str]) -> str:
     query = run.find("?", scheme)
     if query == -1:
         return run
-    fragment = run.find("#", query)
-    rest = run[fragment:] if fragment != -1 else ""
-    return f"{run[: query + 1]}<query removed>{rest}"
+    return f"{run[: query + 1]}<query removed>"
 
 
 def _screen_status_text(text: str, agent_id: str) -> str:
