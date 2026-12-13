@@ -18,7 +18,8 @@ class ScopeViolation(Exception):
 
 
 class UpstreamToolError(Exception):
-    """Raised by mcp_proxy when an upstream tool returns an ``isError`` result.
+    """Raised by mcp_proxy for upstream error text: an ``isError`` result, a JSON-RPC
+    error response, or another client exception that may quote upstream data.
 
     The upstream's message is kept in ``upstream_text``, not in the exception's ``str()``.
     ``@audited`` runs it through the response filter before anything reaches the agent;
@@ -28,6 +29,23 @@ class UpstreamToolError(Exception):
     def __init__(self, upstream_text: str) -> None:
         super().__init__("upstream tool returned an error")
         self.upstream_text = upstream_text
+
+
+class UpstreamTimeout(Exception):
+    """Raised by mcp_proxy when a proxied call exceeds the module's ``call_timeout``.
+
+    The text is scoped-mcp's own (the registered tool name and the limit), so it reaches
+    the agent as it is.
+    """
+
+
+class UpstreamUnavailable(ConnectionError):
+    """Raised by mcp_proxy when its stdio upstream is down and could not be reconnected.
+
+    Names the class of the reconnect failure only: that exception's text comes from the
+    child process or the client library. A ConnectionError, so it stays on the transport
+    path rather than being treated as upstream tool output.
+    """
 
 
 class HitlRejectedError(Exception):

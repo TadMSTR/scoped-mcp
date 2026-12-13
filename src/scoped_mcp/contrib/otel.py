@@ -41,11 +41,151 @@ import structlog
 from opentelemetry import trace
 from opentelemetry.trace import Status, StatusCode
 
-from ..audit import _redact_string
+from ..audit import _MAX_ARG_LEN, log_screening_failure, screen_reported_text
 from ..session import read_run_identity
 
 _TRACER_NAME = "scoped_mcp"
 _log = structlog.get_logger("ops")
+
+# Exception-event attributes whose values are free text from an exception.
+_EXCEPTION_TEXT_KEYS = ("exception.message", "exception.stacktrace")
+
+
+def _span_text(text: str, source: str, *, limit: int | None = _MAX_ARG_LEN) -> str:
+    """Error text as it may be exported: filtered, redacted and, by default, bounded."""
+    screened = screen_reported_text(text, source, "otel", patterns=True)
+    if limit is not None and len(screened) > limit:
+        return screened[:limit] + "...[truncated]"
+    return screened
+
+
+def _bounded_attributes(attributes: Any, dropped: int) -> Any:
+    from opentelemetry.attributes import BoundedAttributes
+
+    bounded = BoundedAttributes(attributes=attributes, extended_attributes=True)
+    bounded.dropped = dropped
+    return bounded
+
+
+def _bounded_list(items: Any, dropped: int) -> Any:
+    from opentelemetry.sdk.util import BoundedList
+
+    bounded = BoundedList.from_seq(None, items)
+    bounded.dropped = dropped
+    return bounded
+
+
+class RedactingSpanExporter:
+    """Wraps a SpanExporter; every span leaves with its error text screened (#1677).
+
+    Some spans scoped-mcp does not create carry raw error text. fastmcp's client span
+    puts an upstream ``isError`` text in its status and records any client exception
+    whole, and the SDK's ``use_span`` does the same for any span opened with the
+    defaults. This screens, on every exported span, the status description and the
+    ``exception.message`` / ``exception.stacktrace`` of each event, with the response
+    filter and the log sinks' redaction. Attributes and everything else pass unchanged.
+    """
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+
+    def export(self, spans: Any) -> Any:
+        return self._inner.export([self._screen(span) for span in spans])
+
+    def shutdown(self) -> None:
+        self._inner.shutdown()
+
+    def force_flush(self, timeout_millis: int = 30000) -> bool:
+        return self._inner.force_flush(timeout_millis)
+
+    @staticmethod
+    def _screen(span: Any) -> Any:
+        from opentelemetry.sdk.trace import Event, ReadableSpan
+
+        try:
+            status = span.status
+            if status.description:
+                status = Status(status.status_code, _span_text(status.description, span.name))
+            events = []
+            for event in span.events:
+                attrs = event.attributes or {}
+                if any(k in attrs for k in _EXCEPTION_TEXT_KEYS):
+                    attrs = dict(attrs)
+                    if "exception.message" in attrs:
+                        attrs["exception.message"] = _span_text(
+                            str(attrs["exception.message"]), span.name
+                        )
+                    if "exception.stacktrace" in attrs:
+                        attrs["exception.stacktrace"] = _span_text(
+                            str(attrs["exception.stacktrace"]), span.name, limit=None
+                        )
+                    attrs = _bounded_attributes(attrs, event.dropped_attributes)
+                    event = Event(event.name, attrs, event.timestamp)
+                events.append(event)
+            # The SDK reports a dropped count only from its own bounded containers; the
+            # plain sequences the accessors return would export every count as 0.
+            return ReadableSpan(
+                name=span.name,
+                context=span.context,
+                parent=span.parent,
+                resource=span.resource,
+                attributes=_bounded_attributes(span.attributes, span.dropped_attributes),
+                events=_bounded_list(events, span.dropped_events),
+                links=_bounded_list(span.links, span.dropped_links),
+                kind=span.kind,
+                status=status,
+                start_time=span.start_time,
+                end_time=span.end_time,
+                instrumentation_scope=span.instrumentation_scope,
+            )
+        except Exception as exc:
+            # Never export what could not be screened: the span survives, its text does not.
+            from opentelemetry.sdk.trace import ReadableSpan
+
+            log_screening_failure("otel_span_screen_failed", type(exc).__name__)
+
+            return ReadableSpan(
+                name=span.name,
+                context=span.context,
+                parent=span.parent,
+                resource=span.resource,
+                kind=span.kind,
+                status=Status(span.status.status_code),
+                start_time=span.start_time,
+                end_time=span.end_time,
+                instrumentation_scope=span.instrumentation_scope,
+            )
+
+
+def install_tracer_provider(exporter: Any = None, *, batch: bool = True) -> bool:
+    """Install the process tracer provider, exporting through ``RedactingSpanExporter``.
+
+    ``exporter`` defaults to the OTLP exporter the standard ``OTEL_EXPORTER_OTLP_*``
+    environment selects. Returns False, and changes nothing, when an SDK provider is
+    already installed: its exporters are not ours to wrap, so spans other code creates
+    would leave unscreened. That is logged as ``otel_span_redaction_unavailable``.
+    """
+    from opentelemetry.sdk.resources import Resource
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import BatchSpanProcessor, SimpleSpanProcessor
+
+    if "sdk" in type(trace.get_tracer_provider()).__module__:
+        _log.warning(
+            "otel_span_redaction_unavailable",
+            reason="an SDK tracer provider was already installed; its export is not screened",
+        )
+        return False
+    if exporter is None:
+        if os.environ.get("OTEL_EXPORTER_OTLP_PROTOCOL", "").startswith("http"):
+            from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+        else:
+            from opentelemetry.exporter.otlp.proto.grpc.trace_exporter import OTLPSpanExporter
+        exporter = OTLPSpanExporter()
+    processor = BatchSpanProcessor if batch else SimpleSpanProcessor
+    provider = TracerProvider(resource=Resource.create())
+    provider.add_span_processor(processor(RedactingSpanExporter(exporter)))
+    trace.set_tracer_provider(provider)
+    return True
 
 
 def _credential_gauge_values(health: dict) -> tuple[float, float]:
@@ -158,7 +298,11 @@ class OtelMiddleware:
         kwargs: dict[str, Any],
         call_next: Callable,
     ) -> Any:
-        with self._tracer.start_as_current_span(tool_name) as span:
+        # The SDK defaults would record the raw exception (message and traceback) and
+        # replace the redacted status below with f"{type}: {exc}" on the way out.
+        with self._tracer.start_as_current_span(
+            tool_name, record_exception=False, set_status_on_exception=False
+        ) as span:
             span.set_attribute("scoped_mcp.agent.id", agent_ctx.agent_id)
             span.set_attribute("scoped_mcp.agent.type", agent_ctx.agent_type)
             span.set_attribute("scoped_mcp.tool.name", tool_name)
@@ -175,14 +319,18 @@ class OtelMiddleware:
                 span.set_attribute("scoped_mcp.call.status", "ok")
                 return result
             except Exception as exc:
+                try:
+                    text = _span_text(str(exc), tool_name)
+                except Exception:
+                    text = type(exc).__name__
                 span.add_event(
                     "exception",
                     attributes={
                         "exception.type": type(exc).__name__,
-                        "exception.message": _redact_string(str(exc)),
+                        "exception.message": text,
                         "exception.stacktrace": "",
                     },
                 )
-                span.set_status(Status(StatusCode.ERROR, _redact_string(str(exc))))
+                span.set_status(Status(StatusCode.ERROR, text))
                 span.set_attribute("scoped_mcp.call.status", "error")
                 raise

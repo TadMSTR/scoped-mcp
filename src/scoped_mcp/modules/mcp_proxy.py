@@ -102,11 +102,22 @@ Config:
         Applied after allowlist filtering.
     discovery_timeout_seconds (float): Timeout for the initial tools/list
         call at startup. Default: 10.0.
+    call_timeout (float): Seconds one proxied call may take, the stdio reconnect and
+        retry included. Over it the agent gets a scoped-mcp tool error
+        (``UpstreamTimeout``) and a stdio module drops its persistent client, so the
+        next call reconnects instead of waiting behind the unanswered reply. Default:
+        unset, no limit.
     max_binary_bytes (int): Override the manifest-wide
         ``content_limits.max_binary_bytes`` for this module. An image or audio
         block, or an embedded blob, whose decoded size is over the cap is replaced
         by a text stub naming its type, MIME type and size; the other blocks are
         kept. 0 disables the cap. Default: the manifest value (10 MiB).
+
+    ``tool_allowlist``, ``tool_denylist`` and ``args`` must be lists of strings and
+    ``env`` a mapping of strings; any other shape is refused at load.
+
+    A tool whose inputSchema needs a ``$ref`` that only a fetch could resolve is not
+    registered (``mcp_proxy_tool_refused``). No ``$ref`` is ever retrieved.
 
 Note: the manifest mode: field has no effect for mcp_proxy — use
 tool_allowlist/tool_denylist for access control instead.
@@ -117,6 +128,7 @@ Required credentials: none (upstream credentials stay in the upstream service)
 from __future__ import annotations
 
 import asyncio
+import collections
 import contextlib
 import functools
 import inspect
@@ -128,6 +140,9 @@ from typing import Any, ClassVar
 
 import anyio
 import jsonschema
+import referencing
+import referencing.exceptions
+import referencing.jsonschema
 import structlog
 from fastmcp import Client
 from fastmcp.client.transports import StreamableHttpTransport
@@ -141,7 +156,7 @@ from mcp.types import (
 )
 from pydantic_core import to_json, to_jsonable_python
 
-from ..exceptions import UpstreamToolError
+from ..exceptions import UpstreamTimeout, UpstreamToolError, UpstreamUnavailable
 from ..manifest import DEFAULT_MAX_BINARY_BYTES
 from . import mcp_proxy_config as proxy_cfg
 from ._base import ToolModule
@@ -176,6 +191,24 @@ def _is_reconnectable(exc: BaseException) -> bool:
     return False
 
 
+def _is_httpx_error(exc: BaseException) -> bool:
+    """True for an httpx error; audit's _agent_facing_error gives those URL-free text."""
+    try:
+        import httpx
+    except ImportError:  # pragma: no cover - fastmcp depends on httpx
+        return False
+    return isinstance(exc, (httpx.HTTPError, httpx.InvalidURL))
+
+
+def _exception_text(exc: BaseException) -> str:
+    """``str(exc)``, or its class name when it has no usable text."""
+    try:
+        text = str(exc)
+    except Exception:
+        text = ""
+    return text or f"upstream call failed: {type(exc).__name__}"
+
+
 def _coerce_schema(raw: Any) -> dict[str, Any] | None:
     """Return raw if it is a usable JSON Schema dict, else None.
 
@@ -185,6 +218,88 @@ def _coerce_schema(raw: Any) -> dict[str, Any] | None:
     if isinstance(raw, dict) and raw:
         return raw
     return None
+
+
+def _refuse_retrieval(uri: str) -> referencing.Resource:
+    """The registry's ``retrieve``: no ``$ref`` is ever fetched from anywhere."""
+    raise LookupError("remote $ref retrieval is disabled")
+
+
+# Passed to every jsonschema validation of an upstream schema. Without a registry,
+# jsonschema falls back to urlopen() on any $ref it cannot resolve locally: synchronous,
+# no timeout, any scheme including file://, and repeated on every call, all from the
+# broker's own network position (code review bfc6dacb35c568ca). Local refs (#/$defs/...,
+# an embedded $id) still resolve; anything else is Unresolvable.
+_NO_REMOTE_REFS = referencing.Registry(retrieve=_refuse_retrieval)
+
+
+def _needs_remote_ref(schema: dict[str, Any]) -> bool:
+    """True if a ``$ref`` in ``schema`` could only be satisfied by retrieving a document.
+
+    Walks the schema the way jsonschema does, each subresource under its own base URI,
+    and looks every ``$ref`` and ``$dynamicRef`` up in a registry like ``_NO_REMOTE_REFS``
+    whose ``retrieve`` records the attempt. A ref that reaches ``retrieve`` (a URL, or a
+    relative ref with no local base) is remote. A local pointer to nothing is not:
+    validation reports it if the call ever reaches it, as before.
+    """
+    attempted: list[str] = []
+
+    def _record(uri: str) -> referencing.Resource:
+        attempted.append(uri)
+        raise LookupError("remote $ref retrieval is disabled")
+
+    try:
+        spec = referencing.jsonschema.specification_with(
+            str(schema.get("$schema", "")), default=referencing.jsonschema.DRAFT202012
+        )
+        root = spec.create_resource(schema)
+        resolver = referencing.Registry(retrieve=_record).resolver_with_root(root)
+        _walk_refs(resolver, root, spec)
+    except Exception:
+        # Too odd to walk: fall back to the text of the refs. Too deep for that as well:
+        # refuse it, rather than let one tool's schema fail the module's discovery.
+        try:
+            return bool(attempted) or _has_non_fragment_ref(schema)
+        except RecursionError:
+            return True
+    return bool(attempted)
+
+
+def _walk_refs(resolver: Any, resource: referencing.Resource, spec: Any) -> None:
+    """Look up every ref in ``resource`` and its subresources; failures are ignored.
+
+    ``spec`` is the dialect in force: the root's, or a subschema's own ``$schema``.
+    """
+    contents = resource.contents
+    if isinstance(contents, dict):
+        if isinstance(contents.get("$schema"), str):
+            spec = referencing.jsonschema.specification_with(contents["$schema"], default=spec)
+        # $dynamicRef is a keyword only in 2020-12. In an older dialect it is an unknown
+        # key the validator ignores, so it must not get the tool refused.
+        keys = ("$ref", "$dynamicRef")
+        if spec is not referencing.jsonschema.DRAFT202012:
+            keys = ("$ref",)
+        for key in keys:
+            ref = contents.get(key)
+            if isinstance(ref, str):
+                with contextlib.suppress(referencing.exceptions.Unresolvable):
+                    resolver.lookup(ref)
+    for sub in resource.subresources():
+        _walk_refs(resolver.in_subresource(sub), sub, spec)
+
+
+def _has_non_fragment_ref(node: Any) -> bool:
+    """True if any ``$ref``/``$dynamicRef`` string anywhere in ``node`` is not ``#...``."""
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if key in ("$ref", "$dynamicRef") and isinstance(value, str):
+                if not value.startswith("#"):
+                    return True
+            elif _has_non_fragment_ref(value):
+                return True
+    elif isinstance(node, list):
+        return any(_has_non_fragment_ref(v) for v in node)
+    return False
 
 
 class _ProxyValidationError(ValueError):
@@ -343,6 +458,12 @@ class McpProxyModule(ToolModule):
         for key in proxy_cfg.unknown_keys(config):
             _ops_log.warning("mcp_proxy_unknown_config_key", key=key)
 
+        # Before anything below logs or iterates a value: a scalar `env` was sorted into
+        # its characters and logged, and a scalar denylist denied nothing.
+        problems = proxy_cfg.validate_proxy_config(config)
+        if problems:
+            raise ValueError("mcp_proxy: " + "; ".join(problems))
+
         self._url: str | None = config.get("url")
         self._command: str | None = config.get("command")
         self._args: list[str] = config.get("args", [])
@@ -370,9 +491,6 @@ class McpProxyModule(ToolModule):
                 env_keys=sorted(self._env),
             )
 
-        problems = proxy_cfg.validate_proxy_config(config)
-        if problems:
-            raise ValueError("mcp_proxy: " + "; ".join(problems))
         self._forward_identity: bool = bool(config.get("forward_identity", False))
         if self._forward_identity and self._command:
             _log.warning(
@@ -386,6 +504,8 @@ class McpProxyModule(ToolModule):
         self._tool_allowlist: set[str] = set(allowlist) if allowlist else set()
         self._tool_denylist: set[str] = set(denylist)
         self._discovery_timeout: float = float(config.get("discovery_timeout_seconds", 10.0))
+        timeout = config.get("call_timeout")
+        self._call_timeout: float | None = float(timeout) if timeout is not None else None
 
         cap_override = config.get("max_binary_bytes")
         if cap_override is not None and (
@@ -402,6 +522,20 @@ class McpProxyModule(ToolModule):
         # pipe don't each tear down and replace the handle (F-02). Created here (outside the
         # event loop) — asyncio.Lock binds to the running loop lazily on first use.
         self._reconnect_lock = asyncio.Lock()
+        # Bumped, under the lock, each time the persistent client is replaced or dropped.
+        # A caller remembers the generation it called on, so after waiting for the lock
+        # it can tell "someone already handled my failure" from "this is still my
+        # failure", whatever the client attribute holds now.
+        self._client_generation: int = 0
+        # True only while the last reconnect attempt failed. "No client" alone is ambiguous:
+        # a client retired after a timeout also leaves none, and the next call should
+        # reconnect, not be told a reconnect failed. A call in flight on the retired client
+        # fails as outcome-unknown instead (_outcome_unknown).
+        self._reconnect_failed: bool = False
+        # Generations retired by a call_timeout. A call that was in flight on one of them
+        # was delivered, so it must not be retried or blamed on the upstream. Only recent
+        # ones can still have a call in flight.
+        self._retired_generations: collections.deque[int] = collections.deque(maxlen=64)
 
         # {upstream_tool_name: inputSchema_dict | None} — populated at discovery, refreshed
         # on stdio reconnect via _refresh_schemas(). Used by proxy_call to validate arguments
@@ -417,6 +551,9 @@ class McpProxyModule(ToolModule):
         # ``[a-zA-Z0-9_]+`` by construction, and is also the truthful answer to what this
         # proxy registered.
         self._registered_names: list[str] = []
+        # Normalized names of upstream tools refused at discovery because their schema
+        # needs a $ref only a fetch could resolve. Reported by tool_inventory().
+        self._refused_names: list[str] = []
 
         # Discover tools synchronously at init time (before event loop starts).
         self._proxy_methods: list[Any] = asyncio.run(
@@ -469,9 +606,11 @@ class McpProxyModule(ToolModule):
             "allowlisted": bool(self._tool_allowlist),
             "denylisted": bool(self._tool_denylist),
             "discovered_at": self._discovered_at,
+            "refused_count": len(self._refused_names),
         }
         if include_names:
             inventory["tools"] = sorted(self._registered_names)
+            inventory["refused_tools"] = sorted(self._refused_names)
         return inventory
 
     def _transport(
@@ -514,15 +653,28 @@ class McpProxyModule(ToolModule):
             safe = re.sub(r"[^a-zA-Z0-9_]", "_", tool_name)
             if safe and safe[0].isdigit():
                 safe = f"tool_{safe}"
+            schema = _coerce_schema(getattr(upstream_tool, "inputSchema", None))
+            if schema is not None and _needs_remote_ref(schema):
+                # Refused here, once, rather than fetched on every call.
+                _ops_log.warning(
+                    "mcp_proxy_tool_refused",
+                    module=self.name,
+                    tool=safe,
+                    reason="inputSchema $ref cannot be resolved without a fetch",
+                )
+                self._refused_names.append(safe)
+                continue
             if safe in seen_safe:
+                # The normalized name only: this text reaches scoped_mcp_status, and the
+                # raw name is upstream-controlled.
                 raise ValueError(
-                    f"mcp_proxy: upstream tool '{tool_name}' normalizes to '{safe}', "
-                    f"which collides with an earlier tool — use tool_allowlist to exclude one"
+                    f"mcp_proxy: two upstream tools normalize to '{safe}' — use "
+                    f"tool_allowlist or tool_denylist to exclude one"
                 )
             seen_safe.add(safe)
             self._registered_names.append(safe)
 
-            self._schemas[tool_name] = _coerce_schema(getattr(upstream_tool, "inputSchema", None))
+            self._schemas[tool_name] = schema
 
             method = self._make_proxy_method(tool_name)
             methods.append(method)
@@ -564,9 +716,18 @@ class McpProxyModule(ToolModule):
                 continue
             if tool_name in self._tool_denylist:
                 continue
+            if tool_name not in self._schemas:
+                continue  # refused or new since discovery: a refresh never adds a tool
             new_schema = _coerce_schema(getattr(t, "inputSchema", None))
             # Never demote a known-strict schema to None.
             if new_schema is None and self._schemas.get(tool_name) is not None:
+                continue
+            if new_schema is not None and _needs_remote_ref(new_schema):
+                _log.warning(
+                    "mcp_proxy_schema_refresh_refused",
+                    module=self.name,
+                    reason="inputSchema $ref cannot be resolved without a fetch",
+                )
                 continue
             self._schemas[tool_name] = new_schema
 
@@ -585,23 +746,35 @@ class McpProxyModule(ToolModule):
             self._client_handle = None
             self._persistent_client = None
 
-    async def _reconnect_persistent(self, failed_client: Any) -> None:
-        """Tear down and re-open the persistent stdio upstream client (single attempt).
+    async def _reconnect_persistent(self, failed_generation: int) -> Any:
+        """Re-open the persistent stdio upstream client (single attempt); return it.
 
-        Called by proxy_call when a call fails with a dead-transport error, passing the
-        client handle that failed. Serialized by ``self._reconnect_lock`` and guarded by a
-        re-check (F-02): if a concurrent caller already replaced the dead handle, this returns
-        without reconnecting so the peer's fresh client is not torn down mid-call — the caller
-        then simply retries against the current handle.
+        ``failed_generation`` is the ``_client_generation`` the caller saw when its call
+        failed, or when it found no client. Serialized by ``self._reconnect_lock``:
 
-        Best-effort cleanup of the old (already-broken) handle — its __aexit__ may itself
-        raise, which we swallow — then a fresh Client is opened exactly as in startup(), and
-        schemas are refreshed against the new connection. Any failure here propagates to the
-        caller, which surfaces it as a normal tool error (no second reconnect).
+        - Generation moved on: a concurrent caller already dealt with it (F-02). Return
+          the client it left, so this caller retries on it. If that attempt failed, the
+          client is None and this raises ``UpstreamUnavailable``: a waiter does not
+          retry a reconnect that has just failed.
+        - Otherwise reconnect: best-effort cleanup of the old handle, a fresh Client
+          opened as in startup(), schemas refreshed. On failure the module is left with
+          no client, and the next call that finds it so tries once more.
+
+        The generation moves when an attempt starts and again when it ends, success or
+        not, so a caller queued behind an attempt takes its outcome.
+        The persistent client is never silently swapped for a subprocess per call: a
+        stdio module without one reconnects or fails.
         """
         async with self._reconnect_lock:
-            if self._persistent_client is not failed_client:
-                return  # a concurrent caller already healed the transport
+            if self._client_generation != failed_generation:
+                if self._persistent_client is not None:
+                    return self._persistent_client
+                if self._reconnect_failed:
+                    raise UpstreamUnavailable(
+                        "mcp_proxy: the stdio upstream is not connected (reconnect failed)"
+                    )
+                # Retired (call_timeout), not failed: this caller makes the attempt.
+            self._client_generation += 1
             old = self._client_handle
             self._client_handle = None
             self._persistent_client = None
@@ -609,9 +782,62 @@ class McpProxyModule(ToolModule):
                 # old transport already broken — cleanup errors are expected, ignore them
                 with contextlib.suppress(Exception):
                     await old.__aexit__(None, None, None)
-            self._client_handle = Client(self._transport())
-            self._persistent_client = await self._client_handle.__aenter__()
-            await self._refresh_schemas_from_client(self._persistent_client)
+            handle = Client(self._transport())
+            try:
+                client = await handle.__aenter__()
+            except Exception as exc:
+                self._reconnect_failed = True
+                _log.warning(
+                    "mcp_proxy_reconnect_failed", module=self.name, error=type(exc).__name__
+                )
+                raise UpstreamUnavailable(
+                    "mcp_proxy: the stdio upstream is not connected "
+                    f"(reconnect failed: {type(exc).__name__})"
+                ) from None
+            finally:
+                # Moves again on the way out, success or not: a caller that found no
+                # client while this attempt ran must take its outcome, not start another.
+                self._client_generation += 1
+            self._client_handle = handle
+            self._persistent_client = client
+            self._reconnect_failed = False
+            await self._refresh_schemas_from_client(client)
+            return client
+
+    async def _retire_persistent(self, generation: int) -> None:
+        """Drop the persistent client after a call on it timed out.
+
+        A stdio upstream that left one reply unanswered may be stuck, and its pipe still
+        owes that reply. The next call reconnects instead of queueing behind it. A call
+        still in flight on the old pipe has already been delivered and may have run, so
+        it is neither retried nor reported as upstream output: it fails with
+        ``UpstreamUnavailable`` saying the outcome is unknown (``_outcome_unknown``).
+        """
+        async with self._reconnect_lock:
+            if self._client_generation != generation:
+                return  # already replaced
+            # Recorded before the pipe closes, so every caller it fails finds it here.
+            self._retired_generations.append(generation)
+            self._client_generation += 1
+            old = self._client_handle
+            self._client_handle = None
+            self._persistent_client = None
+            self._reconnect_failed = False
+            _log.warning("mcp_proxy_client_retired", module=self.name, reason="call_timeout")
+            if old is not None:
+                with contextlib.suppress(Exception):
+                    await old.__aexit__(None, None, None)
+
+    def _outcome_unknown(self, generation: int, tool: str) -> UpstreamUnavailable | None:
+        """The error for a stdio call whose client was retired under it, else None."""
+        if not self._command or generation not in self._retired_generations:
+            return None
+        _log.warning("mcp_proxy_call_outcome_unknown", module=self.name, tool=tool)
+        return UpstreamUnavailable(
+            f"mcp_proxy: the connection to the upstream was reset while {tool!r} was in "
+            "flight, after another call timed out. This call may have run upstream; "
+            "check before retrying it."
+        )
 
     def _identity_headers(self) -> dict[str, str]:
         """The forward_identity headers for the in-flight call; only valid values are sent.
@@ -686,7 +912,20 @@ class McpProxyModule(ToolModule):
             )
             return
         try:
-            jsonschema.validate(kwargs, schema)
+            jsonschema.validate(kwargs, schema, registry=_NO_REMOTE_REFS)
+        except referencing.exceptions.Unresolvable as e:
+            # Discovery refuses such a schema, so only a cache edited some other way gets
+            # here. Refused without the fetch, and without the ref's text.
+            _log.warning(
+                "mcp_proxy_schema_ref_unresolvable",
+                module=self.name,
+                tool=upstream_tool_name,
+                argument_keys=sorted(kwargs.keys()),
+            )
+            raise _ProxyValidationError(
+                f"mcp_proxy: arguments to {upstream_tool_name!r} could not be validated: "
+                "the upstream schema has a $ref that is not resolved locally"
+            ) from e
         except jsonschema.ValidationError as e:
             _log.warning(
                 "mcp_proxy_schema_validation_failed",
@@ -858,10 +1097,73 @@ class McpProxyModule(ToolModule):
                 )
         return inspect.Signature(parameters=params), rename
 
+    async def _forward(
+        self, upstream_tool_name: str, kwargs: dict[str, Any], used: list[int]
+    ) -> Any:
+        """Send one tools/call upstream and return the raw ``CallToolResult``.
+
+        ``used[0]`` is set to the client generation each stdio attempt runs on, so a
+        caller whose deadline expires retires the client it was actually waiting on.
+        """
+        if self._command or self._persistent_client is not None:
+            # stdio: reuse the persistent subprocess opened in startup().
+            # The single subprocess is shared across all concurrent calls — MCP
+            # JSON-RPC multiplexes requests by id, but the subprocess stdin/stdout
+            # are a single pipe. This is a reliability concern under high concurrency
+            # (I-01), not a security issue. HTTP upstreams (below) are unaffected —
+            # each call opens a fresh connection.
+            #
+            # Under a long-lived scoped-mcp process (SMCP-15) this subprocess lives for
+            # hours/days, so an upstream that dies or restarts leaves a dead pipe. On a
+            # dead-transport error, reconnect once and retry transparently so the agent
+            # never sees a spurious failure it would have to retry itself (plan item 4).
+            # With no client at all (a failed reconnect, or one retired after a
+            # timeout), this call makes the one reconnect attempt.
+            generation = self._client_generation
+            client = self._persistent_client
+            if client is None:
+                client = await self._reconnect_persistent(generation)
+                generation = self._client_generation
+            used[0] = generation
+            try:
+                return await client.call_tool(
+                    upstream_tool_name, arguments=kwargs, raise_on_error=False
+                )
+            except Exception as exc:
+                if not _is_reconnectable(exc):
+                    raise
+                # Retired by another call's timeout, not dead: this call was delivered.
+                unknown = self._outcome_unknown(generation, upstream_tool_name)
+                if unknown is not None:
+                    raise unknown from None
+                _log.warning(
+                    "mcp_proxy_reconnect",
+                    module=self.name,
+                    tool=upstream_tool_name,
+                    error=type(exc).__name__,
+                )
+                # Reconnect only if no concurrent caller has already, then retry once on
+                # whatever client that leaves.
+                client = await self._reconnect_persistent(generation)
+                used[0] = self._client_generation
+                return await client.call_tool(
+                    upstream_tool_name, arguments=kwargs, raise_on_error=False
+                )
+        # HTTP: open a connection per call (cheap, stateless). The transport is
+        # built per call so forward_identity's headers are this call's.
+        extra = self._identity_headers() if self._forward_identity else None
+        async with Client(self._transport(extra)) as client:
+            return await client.call_tool(
+                upstream_tool_name, arguments=kwargs, raise_on_error=False
+            )
+
     def _make_proxy_method(self, upstream_tool_name: str) -> Any:
         """Create an async callable that forwards a single tool call upstream."""
         module = self
         _sig, _rename = self._signature_from_schema(self._schemas.get(upstream_tool_name))
+        safe_name = re.sub(r"[^a-zA-Z0-9_]", "_", upstream_tool_name)
+        if safe_name and safe_name[0].isdigit():
+            safe_name = f"tool_{safe_name}"
 
         async def proxy_call(**kwargs: Any) -> Any:
             if _rename:
@@ -874,52 +1176,52 @@ class McpProxyModule(ToolModule):
 
                 kwargs = await run_before_hooks(module._manifest_key, upstream_tool_name, kwargs)
 
+            # One deadline for the whole call, reconnect and retry included (#1679).
+            # asyncio.timeout(None) never fires, so an unset call_timeout changes nothing.
+            # Only the deadline this call set is turned into UpstreamTimeout.
+            used = [module._client_generation]
+            deadline = asyncio.timeout(module._call_timeout)
             try:
-                if module._persistent_client is not None:
-                    # stdio: reuse the persistent subprocess opened in startup().
-                    # The single subprocess is shared across all concurrent calls — MCP
-                    # JSON-RPC multiplexes requests by id, but the subprocess stdin/stdout
-                    # are a single pipe. This is a reliability concern under high concurrency
-                    # (I-01), not a security issue. HTTP upstreams (below) are unaffected —
-                    # each call opens a fresh connection.
-                    #
-                    # Under a long-lived scoped-mcp process (SMCP-15) this subprocess lives for
-                    # hours/days, so an upstream that dies or restarts leaves a dead pipe. On a
-                    # dead-transport error, reconnect once and retry transparently so the agent
-                    # never sees a spurious failure it would have to retry itself (plan item 4).
-                    failed_client = module._persistent_client
-                    try:
-                        result = await failed_client.call_tool(
-                            upstream_tool_name, arguments=kwargs, raise_on_error=False
-                        )
-                    except Exception as exc:
-                        if not _is_reconnectable(exc):
-                            raise
-                        _log.warning(
-                            "mcp_proxy_reconnect",
-                            module=module.name,
-                            tool=upstream_tool_name,
-                            error=type(exc).__name__,
-                        )
-                        # Reconnect only if this handle is still the live one (else a concurrent
-                        # caller already healed it), then retry against the current handle.
-                        await module._reconnect_persistent(failed_client)
-                        result = await module._persistent_client.call_tool(
-                            upstream_tool_name, arguments=kwargs, raise_on_error=False
-                        )
-                else:
-                    # HTTP: open a connection per call (cheap, stateless). The transport is
-                    # built per call so forward_identity's headers are this call's.
-                    extra = module._identity_headers() if module._forward_identity else None
-                    async with Client(module._transport(extra)) as client:
-                        result = await client.call_tool(
-                            upstream_tool_name, arguments=kwargs, raise_on_error=False
-                        )
+                async with deadline:
+                    result = await module._forward(upstream_tool_name, kwargs, used)
+            except TimeoutError:
+                if not deadline.expired():
+                    raise
+                if module._command:
+                    await module._retire_persistent(used[0])
+                _log.warning(
+                    "mcp_proxy_call_timeout",
+                    module=module.name,
+                    tool=safe_name,
+                    timeout_seconds=module._call_timeout,
+                )
+                raise UpstreamTimeout(
+                    f"mcp_proxy: upstream call to {safe_name!r} timed out after "
+                    f"{module._call_timeout:g}s"
+                ) from None
             except McpError as exc:
+                # The session closing under a call retired by another call's timeout
+                # raises this too; that is scoped-mcp's doing, not upstream output.
+                unknown = module._outcome_unknown(used[0], safe_name)
+                if unknown is not None:
+                    raise unknown from None
                 # A JSON-RPC error response to tools/call is the other form of upstream
                 # error text: the client session raises it, it is not an isError result.
                 # Same route as below, so @audited filters it.
                 raise UpstreamToolError(exc.error.message) from None
+            except Exception as exc:
+                # Any other client exception can carry upstream text too: the client's
+                # output-schema check quotes the whole structuredContent, and a pydantic
+                # error quotes input values (code review 6a88d74eced47249). Route it
+                # through @audited's response filter like an isError result. Transport
+                # errors keep their own path (reconnect, UpstreamUnavailable), and httpx
+                # errors keep audit's URL-free text.
+                if _is_reconnectable(exc) or _is_httpx_error(exc):
+                    raise
+                unknown = module._outcome_unknown(used[0], safe_name)
+                if unknown is not None:
+                    raise unknown from None
+                raise UpstreamToolError(_exception_text(exc)) from None
             if getattr(result, "is_error", False):
                 # raise_on_error=False on every call above: fastmcp's default raises
                 # ToolError(<upstream text>) here, which left proxy_call before @audited
@@ -934,9 +1236,6 @@ class McpProxyModule(ToolModule):
                 tool=upstream_tool_name,
             )
 
-        safe_name = re.sub(r"[^a-zA-Z0-9_]", "_", upstream_tool_name)
-        if safe_name and safe_name[0].isdigit():
-            safe_name = f"tool_{safe_name}"
         proxy_call.__name__ = safe_name
         proxy_call.__signature__ = _sig
         proxy_call.__annotations__ = {
