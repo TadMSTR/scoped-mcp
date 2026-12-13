@@ -20,6 +20,7 @@ from fastmcp import FastMCP
 from mcp.types import Tool
 
 from scoped_mcp.audit import audited
+from scoped_mcp.exceptions import UpstreamToolError
 from scoped_mcp.http_auth import BearerTokenVerifier
 from scoped_mcp.identity import (
     AgentContext,
@@ -334,8 +335,11 @@ async def test_proxy_does_not_reconnect_on_normal_tool_error(stdio_module) -> No
 
     stdio_module._reconnect_persistent = AsyncMock()  # spy — must NOT be called
     method = stdio_module.get_tool_methods(mode=None)[0]
-    with pytest.raises(ValueError, match="upstream rejected"):
+    # Not a transport error, so no reconnect. Its text is upstream output, so it goes to
+    # @audited's response filter as an UpstreamToolError (code review 6a88d74eced47249).
+    with pytest.raises(UpstreamToolError) as err:
         await method()
+    assert err.value.upstream_text == "upstream rejected"
     stdio_module._reconnect_persistent.assert_not_called()
 
 

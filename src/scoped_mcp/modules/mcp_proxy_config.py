@@ -50,8 +50,14 @@ KNOWN_CONFIG_KEYS = frozenset(
         "max_binary_bytes",
         "forward_identity",
         "result_attributes",
+        "call_timeout",
     }
 )
+
+#: Keys that must be a list of strings. A YAML scalar here used to be iterated as its
+#: characters: ``tool_denylist: delete_repo`` denied nothing, and a scalar allowlist hid
+#: every tool. ``args`` is spawned as argv.
+_STRING_LIST_KEYS = ("tool_allowlist", "tool_denylist", "args")
 
 RUN_ID_HEADER = "X-Forge-Run-Id"
 TASK_ID_HEADER = "X-Forge-Task-Id"
@@ -103,12 +109,30 @@ def unknown_keys(config: dict[str, Any]) -> list[str]:
 
 
 def validate_proxy_config(config: dict[str, Any]) -> list[str]:
-    """Problems with ``forward_identity`` / ``result_attributes``, one string each.
+    """Problems with the config's shape and its typed keys, one string each.
 
     Shared by manifest validation and McpProxyModule.__init__, so ``scoped-mcp validate``
-    refuses what the module would refuse at startup.
+    refuses what the module would refuse at startup. Messages name the key, never its
+    value: ``env`` and ``headers`` carry secrets.
     """
     errors: list[str] = []
+    for key in _STRING_LIST_KEYS:
+        value = config.get(key)
+        if value is not None and (
+            not isinstance(value, list) or not all(isinstance(v, str) for v in value)
+        ):
+            errors.append(f"{key} must be a list of strings")
+    env = config.get("env")
+    if env is not None and (
+        not isinstance(env, dict)
+        or not all(isinstance(k, str) and isinstance(v, str) for k, v in env.items())
+    ):
+        errors.append("env must be a mapping of variable name to string value")
+    timeout = config.get("call_timeout")
+    if timeout is not None and (
+        isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0
+    ):
+        errors.append("call_timeout must be a number of seconds greater than 0")
     headers = config.get("headers")
     # Checked before anything iterates it: `headers: 5` raised TypeError out of validate
     # and module init, and `headers: [...]` passed silently (same class as transform).

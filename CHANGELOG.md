@@ -7,7 +7,58 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+To be released as 1.23.0. Hardening of the `mcp_proxy` request path from a code review of
+1.22.2, plus one new config key (`call_timeout`).
+
+### Added
+- **mcp_proxy: `call_timeout`.** Seconds one proxied call may take, the stdio reconnect and
+  retry included (vikunja#1679). Over it the agent gets a tool error naming the tool and the
+  limit, the ops log gets `mcp_proxy_call_timeout`, and a stdio module replaces its
+  persistent client on the next call. Unset by default, which keeps the old behaviour.
+
+### Security
+- **mcp_proxy: upstream schemas could make the broker retrieve a document.** Argument
+  validation now uses a reference registry that never retrieves anything. A tool whose
+  `inputSchema` needs an external `$ref` is not registered: it is logged as
+  `mcp_proxy_tool_refused` and counted in `tool_inventory` (`refused_count`, and
+  `refused_tools` in `scoped_mcp_status`). `referencing` is now a direct dependency.
+- **`scoped_mcp_status` returned module error text unscreened.** A module's startup,
+  discovery or self-heal error is now stored only after the agent-facing screening: the
+  response filter, known secret values and URL userinfo. A secrets-file parse error is
+  reduced to its class and the file path. The ops log keeps the full text, and the health
+  file and alerts keep the class only, as before. A tool-name collision now names the
+  normalized tool, not the upstream's raw names.
+- **mcp_proxy: some client exceptions skipped `response_filters`.** Only JSON-RPC errors and
+  `isError` results were routed through the filter. Any other exception from the upstream
+  call, except transport errors and httpx errors, is now an `UpstreamToolError`, so its
+  text is screened like any other upstream output. Text that cannot be rendered becomes the
+  exception's class name.
+- **Exported spans carried raw error text.** `OtelMiddleware` no longer lets the SDK record
+  the exception and overwrite the span status, and its own exception event and status are
+  screened and bounded. Spans from other code, including fastmcp's client span for proxied
+  calls (vikunja#1677), are screened on export: scoped-mcp's OTLP pipeline now passes every
+  span through `RedactingSpanExporter`. If another SDK tracer provider is already installed,
+  scoped-mcp logs `otel_span_redaction_unavailable` and leaves it alone.
+- **mcp_proxy: list and mapping keys were not type-checked.** `tool_allowlist`,
+  `tool_denylist` and `args` must be lists of strings and `env` a mapping of strings, at load
+  and in `scoped-mcp validate`. The check runs before the module logs or uses any of them.
+
+### Fixed
+- **A cancelled tool call left no audit record.** `@audited` now writes `tool_cancelled`
+  (tool, agent, duration, arguments as for `tool_call`) and emits `tool.called` with outcome
+  `cancelled`, then lets the cancellation through.
+- **mcp_proxy: a failed stdio reconnect.** A caller waiting behind it got an `AttributeError`,
+  and every later call spawned its own subprocess. Callers waiting on a failed reconnect now
+  get `UpstreamUnavailable`, the next call reconnects once, and the persistent client stays
+  the only client.
+
 ### Tests
+- The pre-call hook (the agent-bus signing hook) and the un-renaming of upstream parameter
+  names such as `from` are exercised through the real proxy call path.
+- The matrix `send` test checks the Authorization header, the JSON body and the encoded room
+  id.
+- OTel redaction is tested against the real SDK with an in-memory exporter, not a MagicMock
+  span.
 - The test suite no longer sends real ops alerts. An autouse fixture in `tests/conftest.py`
   clears every `SCOPED_MCP_ALERT_*` variable before each test, so a run in an environment
   that exports them (an agent session, an operator shell) reaches no Matrix or ntfy sink.

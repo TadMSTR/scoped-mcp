@@ -34,12 +34,13 @@ from datetime import UTC, datetime
 from typing import Any
 
 import structlog
+import yaml
 from fastmcp import FastMCP
 
 from . import modules as modules_pkg
-from .audit import audited, get_ops_logger
+from .audit import audited, get_ops_logger, screen_reported_text
 from .credentials import filter_vault_credentials, resolve_credentials
-from .exceptions import ManifestError
+from .exceptions import CredentialError, ManifestError
 from .identity import AgentContext
 from .manifest import Manifest, ModuleConfig
 from .middleware import MiddlewareChain, ToolCallMiddleware
@@ -194,14 +195,44 @@ async def _alert_optional_module_transitions(
         )
 
 
+def _health_error(exc: BaseException, agent_id: str, secrets_path: str | None = None) -> str:
+    """``module_health[name]["error"]`` for ``exc``: what scoped_mcp_status may show an agent.
+
+    ``f"{type}: {message}"``, the message screened like any other text from outside
+    scoped-mcp that reaches an agent: response filter, known secret values, URL userinfo.
+    The status tool returns it to the agent, and the message can quote an upstream, a
+    dependency URL with its credentials, or a value the broker holds. The ops log keeps
+    the unscreened form; the health file and alerts keep only the type.
+
+    A secrets-file parse error is reduced to its class and the file path: PyYAML quotes
+    the offending line, and secrets-file values are not in the by-value redaction set.
+    """
+    name = type(exc).__name__
+    if isinstance(exc, CredentialError) and isinstance(exc.__cause__, yaml.YAMLError):
+        return f"{name}: Failed to parse secrets file '{secrets_path or '<secrets file>'}'"
+    try:
+        text = str(exc)
+    except Exception:
+        return name
+    return f"{name}: {screen_reported_text(text, 'scoped_mcp_status', agent_id)}"
+
+
+def _screen_health_string(error: str, agent_id: str) -> str:
+    """``_health_error`` for an error already stored as ``"Type: message"`` text."""
+    name, sep, text = error.partition(":")
+    if not sep:
+        return error
+    return f"{name}: {screen_reported_text(text.strip(), 'scoped_mcp_status', agent_id)}"
+
+
 def _redact_module_errors(module_health: dict) -> dict:
     """Return a copy of ``module_health`` with each ``error`` reduced to its type.
 
-    ``module_health[name]["error"]`` is ``f"{type(exc).__name__}: {exc}"``. The
-    message half can embed whatever the raising library chose to include —
-    notably a dependency URL with inline userinfo. Anything written to a file or
-    pushed to an alert gets the type half only; the full string stays in the ops
-    log and the authenticated status tool.
+    ``module_health[name]["error"]`` is ``f"{type(exc).__name__}: {message}"``, the
+    message already screened for the agent by ``_health_error``. Screening is not
+    removal: it can still embed upstream text the filter let through. Anything written
+    to a file or pushed to an alert gets the type half only; the screened string goes to
+    the authenticated status tool, and the unscreened one only to the ops log.
 
     Entries without an ``error`` pass through unchanged, so a ``running`` module
     is untouched.
@@ -474,7 +505,10 @@ def _make_module_lifespan(
                 if isinstance(result, BaseException):
                     err = f"{type(result).__name__}: {result}"
                     ops.error("module_startup_failed", module=manifest_name, error=err)
-                    module_health[manifest_name] = {"status": "failed_startup", "error": err}
+                    module_health[manifest_name] = {
+                        "status": "failed_startup",
+                        "error": _health_error(result, agent_id),
+                    }
                     startup_failed.append(manifest_name)
                 else:
                     module_health.setdefault(manifest_name, {})["status"] = "running"
@@ -1168,7 +1202,10 @@ def build_server(
         if class_name in failed_imports:
             err = failed_imports[class_name]
             ops.error("module_load_failed", module=module_name, class_name=class_name, error=err)
-            module_health[module_name] = {"status": "failed_import", "error": err}
+            module_health[module_name] = {
+                "status": "failed_import",
+                "error": _screen_health_string(err, agent_ctx.agent_id),
+            }
         elif class_name not in available:
             unknown.append(f"{module_name!r} (type={class_name!r})")
     if unknown:
@@ -1221,7 +1258,10 @@ def build_server(
         except Exception as exc:
             err = f"{type(exc).__name__}: {exc}"
             ops.error("module_init_failed", module=module_name, error=err)
-            module_health[module_name] = {"status": "failed_init", "error": err}
+            module_health[module_name] = {
+                "status": "failed_init",
+                "error": _health_error(exc, agent_ctx.agent_id, manifest.credentials.path),
+            }
             continue
         # Expose the manifest key to mcp_proxy for pre-call hook lookups.
         if hasattr(instance, "_manifest_key"):
@@ -1276,7 +1316,7 @@ def build_server(
         except Exception as exc:
             module_health[module_name] = {
                 "status": "failed_init",
-                "error": f"{type(exc).__name__}: {exc}",
+                "error": _health_error(exc, agent_ctx.agent_id, manifest.credentials.path),
             }
             raise
 
@@ -1310,7 +1350,7 @@ def build_server(
         except Exception as exc:
             module_health[module_name] = {
                 "status": "failed_startup",
-                "error": f"{type(exc).__name__}: {exc}",
+                "error": _health_error(exc, agent_ctx.agent_id),
             }
             # A half-started module may hold a subprocess or socket; drop it
             # before the next attempt builds a fresh instance.

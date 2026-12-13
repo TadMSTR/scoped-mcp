@@ -1937,7 +1937,7 @@ wheels = [
 
 [[package]]
 name = "scoped-mcp"
-version = "1.22.2"
+version = "1.23.0"
 source = { editable = "." }
 dependencies = [
     { name = "cryptography" },
@@ -1947,6 +1947,7 @@ dependencies = [
     { name = "jsonschema" },
     { name = "pydantic" },
     { name = "pyyaml" },
+    { name = "referencing" },
     { name = "sqlglot" },
     { name = "structlog" },
 ]
@@ -2021,6 +2022,7 @@ requires-dist = [
     { name = "pyyaml", specifier = ">=6.0,<7.0" },
     { name = "redis", marker = "extra == 'dev'", specifier = ">=5.0,<6" },
     { name = "redis", marker = "extra == 'dragonfly'", specifier = ">=5.0,<6" },
+    { name = "referencing", specifier = ">=0.28.4,<1.0" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.15,<0.18" },
     { name = "sqlglot", specifier = ">=30.0,<31.0" },
     { name = "structlog", specifier = ">=25.0,<27.0" },

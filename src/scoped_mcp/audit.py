@@ -772,6 +772,31 @@ def _agent_facing_error(exc: Exception, tool_name: str, agent_id: str) -> Except
     return ToolError(redacted)
 
 
+#: What replaces text a response filter ``block`` rule matched, or that could not be
+#: filtered, wherever the text is reported rather than returned as a tool error.
+WITHHELD_TEXT = "[withheld by response filter]"
+
+
+def screen_reported_text(text: str, source: str, agent_id: str, *, patterns: bool = False) -> str:
+    """Text from outside scoped-mcp, made fit to report: to an agent, or to a trace store.
+
+    The response filter first, as for a tool result (a ``block`` rule, or a filter that
+    fails, withholds the whole text), then known secret values and URL userinfo. With
+    ``patterns``, also the token-shaped pattern passes the log sinks run; those blank
+    ordinary hex ids, so agent-facing text leaves them off. ``source`` is the name the
+    filter logs a match under.
+    """
+    if _response_filter is not None:
+        try:
+            filtered = _response_filter.filter_response(text, source, agent_id)
+        except Exception:
+            return WITHHELD_TEXT
+        if not isinstance(filtered, str):
+            return WITHHELD_TEXT
+        text = filtered
+    return _redact_string(text) if patterns else _redact_error_text(text)
+
+
 def _redact_error_text(text: str) -> str:
     """Known secret values, then URL userinfo. Not the pattern passes (hex, JWT, bearer):
     they would blank ordinary ids, such as commit SHAs, that agents need in error text."""
@@ -884,6 +909,24 @@ def audited(tool_name: str) -> Callable:
                         _t.add_done_callback(lambda _: None)
 
                 return result
+            except asyncio.CancelledError:
+                # A BaseException, so `except Exception` below never sees it. The client
+                # cancelled (notifications/cancelled, a dropped connection, a deadline)
+                # possibly after the request went upstream, so the call may have had its
+                # effect: record it, then let the cancellation through.
+                elapsed_ms = round((time.monotonic() - start) * 1000, 2)
+                logger.warning(
+                    "tool_cancelled", status="cancelled", elapsed_ms=elapsed_ms, **log_kwargs
+                )
+                if _agent_bus_emit and _agent_bus_comms_dir:
+                    with contextlib.suppress(RuntimeError):
+                        _t = asyncio.create_task(
+                            _emit_agent_bus_event(
+                                tool_name, agent_id, "cancelled", elapsed_ms, session_id
+                            )
+                        )
+                        _t.add_done_callback(lambda _: None)
+                raise
             except Exception as exc:
                 from .exceptions import ScopeViolation  # avoid circular at module level
 

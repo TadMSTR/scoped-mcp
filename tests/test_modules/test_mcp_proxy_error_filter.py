@@ -89,8 +89,9 @@ def _run(transport: str, rules: list[dict] | None) -> Any:
                         async def call_tool(self, *_a: Any, **_k: Any) -> Any:
                             raise BrokenPipeError
 
-                    async def _reconnect(_failed: Any) -> None:
+                    async def _reconnect(_failed_generation: int) -> Any:
                         mod._persistent_client = fresh
+                        return fresh
 
                     mod._persistent_client = _Dead()
                     with patch.object(mod, "_reconnect_persistent", _reconnect):
@@ -250,8 +251,9 @@ def _run_jsonrpc(transport: str, rules: list[dict] | None) -> Any:
             async def call_tool(self, *_a: Any, **_k: Any) -> Any:
                 raise BrokenPipeError
 
-        async def _reconnect(_failed: Any) -> None:
+        async def _reconnect(_failed_generation: int) -> Any:
             mod._persistent_client = _RaisesJsonRpcError()
+            return mod._persistent_client
 
         mod._persistent_client = _Dead()
         with patch.object(mod, "_reconnect_persistent", _reconnect):

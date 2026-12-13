@@ -30,5 +30,22 @@ class UpstreamToolError(Exception):
         self.upstream_text = upstream_text
 
 
+class UpstreamTimeout(Exception):
+    """Raised by mcp_proxy when a proxied call exceeds the module's ``call_timeout``.
+
+    The text is scoped-mcp's own (the registered tool name and the limit), so it reaches
+    the agent as it is.
+    """
+
+
+class UpstreamUnavailable(ConnectionError):
+    """Raised by mcp_proxy when its stdio upstream is down and could not be reconnected.
+
+    Names the class of the reconnect failure only: that exception's text comes from the
+    child process or the client library. A ConnectionError, so it stays on the transport
+    path rather than being treated as upstream tool output.
+    """
+
+
 class HitlRejectedError(Exception):
     """Raised when a tool call is rejected via HITL approval (explicit reject or timeout)."""

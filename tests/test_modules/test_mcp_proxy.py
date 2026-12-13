@@ -240,7 +240,7 @@ def test_colliding_sanitized_names_raises(agent_ctx):
         mock_cm.list_tools = AsyncMock(return_value=[_make_tool(t) for t in tool_names])
         MockClient.return_value = mock_cm
 
-        with pytest.raises(ValueError, match="collides with an earlier tool"):
+        with pytest.raises(ValueError, match="two upstream tools normalize to 'log_event'"):
             McpProxyModule(
                 agent_ctx=agent_ctx,
                 credentials={},
@@ -812,7 +812,9 @@ def test_tool_inventory_never_exposes_url_headers_or_schemas(agent_ctx):
             "allowlisted",
             "denylisted",
             "discovered_at",
+            "refused_count",
             "tools",
+            "refused_tools",
         }
         blob = json.dumps(inv)
         assert "super-secret-token" not in blob

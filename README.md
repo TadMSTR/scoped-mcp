@@ -499,7 +499,7 @@ Notification modules are **write-only by design** — every agent needs to send 
 
 | Module | Description | Key config |
 |--------|-------------|------------|
-| `mcp_proxy` | Forward tool calls to an upstream MCP server (HTTP or stdio) | `url` or `command`, optional `tool_allowlist`, `tool_denylist`, `headers`, `env`, `forward_identity`, `result_attributes` |
+| `mcp_proxy` | Forward tool calls to an upstream MCP server (HTTP or stdio) | `url` or `command`, optional `tool_allowlist`, `tool_denylist`, `headers`, `env`, `call_timeout`, `forward_identity`, `result_attributes` |
 
 `mcp_proxy` connects to upstream MCP servers and re-exposes their tools through scoped-mcp.
 Tools are prefixed with the module name (e.g. `memsearch-mcp_search_memory`). Use
@@ -571,6 +571,34 @@ reconnects **once** and retries, logging `mcp_proxy_reconnect`. This matters und
 long-lived HTTP transport, where a dead pipe would otherwise persist until restart. The
 reconnect is serialized with a lock so concurrent callers do not race to replace the
 client; normal tool errors still propagate untouched so real outages are not masked.
+Since v1.23.0, if the reconnect itself fails, every caller waiting on it gets the same
+`UpstreamUnavailable` error and the next call tries the reconnect once more. A stdio module
+never falls back to spawning a subprocess per call.
+
+**Per-call deadline** (v1.23.0) — `call_timeout` (seconds, unset by default) bounds each
+proxied call, the stdio reconnect and retry included. A call over the limit returns a tool
+error, `upstream call to '<tool>' timed out after <n>s`, and logs `mcp_proxy_call_timeout`.
+On stdio the persistent client is then replaced on the next call rather than reused, since
+the old pipe still owes the timed-out reply. Unset, calls wait as long as the upstream takes.
+Pick a value per upstream: one whose tools run long jobs needs a long one.
+
+```yaml
+modules:
+  example-mcp:
+    type: mcp_proxy
+    config:
+      url: http://localhost:8000/mcp
+      call_timeout: 60
+```
+
+**Config shapes are enforced** (v1.23.0) — `tool_allowlist`, `tool_denylist` and `args` must
+be lists of strings and `env` a mapping of strings. Anything else is refused by
+`scoped-mcp validate` and at load. A plain string there used to be read as its characters.
+
+**Upstream schemas** (v1.23.0) — argument validation never retrieves a `$ref` from outside
+the schema. A tool whose `inputSchema` needs one is not registered: it is logged at startup
+as `mcp_proxy_tool_refused` and counted in `tool_inventory` (`refused_count`, with the names
+in `refused_tools` from `scoped_mcp_status`). Local refs (`#/$defs/...`) work as before.
 
 **Run and task attribution upstream** (v1.20.0) — `forward_identity: true` on an HTTP
 `mcp_proxy` block sends the upstream this call's `X-Forge-Run-Id`, `X-Forge-Task-Id` (each

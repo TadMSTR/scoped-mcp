@@ -34,7 +34,10 @@ async def test_otel_opens_span_per_call(agent_ctx, mock_tracer):
         mw = OtelMiddleware()
     handler = AsyncMock(return_value="ok")
     await mw(agent_ctx, "matrix_send_message", {}, handler)
-    tracer.start_as_current_span.assert_called_once_with("matrix_send_message")
+    # The SDK's own exception recording is off: it would export the raw text (D6).
+    tracer.start_as_current_span.assert_called_once_with(
+        "matrix_send_message", record_exception=False, set_status_on_exception=False
+    )
 
 
 @pytest.mark.asyncio
