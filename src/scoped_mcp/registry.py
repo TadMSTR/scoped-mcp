@@ -202,13 +202,29 @@ async def _alert_optional_module_transitions(
 
 
 # A URL's query string, up to whitespace, a quote or a fragment. Tokens ride in it.
-_URL_QUERY_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://[^\s?#'\"]*)\?[^\s#'\"]*")
+# A run of text up to whitespace or a quote: where a URL in error text ends.
+_URL_TOKEN_RE = re.compile(r"[^\s'\"]+")
+
+
+def _strip_url_query(match: re.Match[str]) -> str:
+    """One token with any URL query removed, up to a fragment. Tokens ride in queries.
+
+    Not one regex over the whole text: anchoring a URL there backtracks over each run of
+    scheme characters, which is quadratic in the length of upstream error text.
+    """
+    token = match.group(0)
+    query = token.find("?")
+    if query == -1 or "://" not in token[:query]:
+        return token
+    fragment = token.find("#", query)
+    rest = token[fragment:] if fragment != -1 else ""
+    return f"{token[: query + 1]}<query removed>{rest}"
 
 
 def _screen_status_text(text: str, agent_id: str) -> str:
     """Error text as scoped_mcp_status may show it: screened, then URL queries removed."""
     screened = screen_reported_text(text, "scoped_mcp_status", agent_id)
-    return _URL_QUERY_RE.sub(r"\1?<query removed>", screened)
+    return _URL_TOKEN_RE.sub(_strip_url_query, screened)
 
 
 def _health_error(exc: BaseException, agent_id: str) -> str:

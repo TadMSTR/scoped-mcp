@@ -421,3 +421,27 @@ async def test_secrets_file_path_in_a_parse_error_is_screened(
     error = (await _status(server))["modules"]["mod"]["error"]
     assert error.startswith("CredentialError: Failed to parse secrets file")
     assert FILTERED not in error
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["a" * 200_000, "a://" + "b" * 200_000, "x://" * 50_000, "x://y?" * 30_000],
+)
+def test_url_query_stripping_is_linear(text: str) -> None:
+    """Status text comes from upstreams; stripping must not be quadratic in its length."""
+    import time
+
+    from scoped_mcp.registry import _screen_status_text
+
+    start = time.perf_counter()
+    _screen_status_text(text, "test-agent")
+    assert time.perf_counter() - start < 1.0
+
+
+def test_url_query_stripping_keeps_text_without_a_url_query() -> None:
+    from scoped_mcp.registry import _screen_status_text
+
+    text = "plain? text with a?b and https://h.test/p#frag and 'https://h.test/q?k=v'"
+    assert _screen_status_text(text, "test-agent") == (
+        "plain? text with a?b and https://h.test/p#frag and 'https://h.test/q?<query removed>'"
+    )
