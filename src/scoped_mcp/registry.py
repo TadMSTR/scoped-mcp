@@ -207,18 +207,18 @@ _URL_TOKEN_RE = re.compile(r"[^\s'\"]+")
 
 
 def _strip_url_query(match: re.Match[str]) -> str:
-    """One token with any URL query removed, up to a fragment. Tokens ride in queries.
+    """One run of text with any URL query removed, up to a fragment. Tokens ride in queries.
 
     Not one regex over the whole text: anchoring a URL there backtracks over each run of
     scheme characters, which is quadratic in the length of upstream error text.
     """
-    token = match.group(0)
-    query = token.find("?")
-    if query == -1 or "://" not in token[:query]:
-        return token
-    fragment = token.find("#", query)
-    rest = token[fragment:] if fragment != -1 else ""
-    return f"{token[: query + 1]}<query removed>{rest}"
+    run = match.group(0)
+    query = run.find("?")
+    if query == -1 or "://" not in run[:query]:
+        return run
+    fragment = run.find("#", query)
+    rest = run[fragment:] if fragment != -1 else ""
+    return f"{run[: query + 1]}<query removed>{rest}"
 
 
 def _screen_status_text(text: str, agent_id: str) -> str:
