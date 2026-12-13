@@ -28,19 +28,19 @@ import inspect
 import json
 import os
 import pkgutil
+import re
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import Any
 
 import structlog
-import yaml
 from fastmcp import FastMCP
 
 from . import modules as modules_pkg
-from .audit import audited, get_ops_logger, screen_reported_text
+from .audit import add_redaction_values, audited, get_ops_logger, screen_reported_text
 from .credentials import filter_vault_credentials, resolve_credentials
-from .exceptions import CredentialError, ManifestError
+from .exceptions import ManifestError
 from .identity import AgentContext
 from .manifest import Manifest, ModuleConfig
 from .middleware import MiddlewareChain, ToolCallMiddleware
@@ -108,18 +108,24 @@ def _resolve_module_credentials(
 
     cred_cfg = manifest.credentials
     if cred_cfg.source == "vault":
-        return filter_vault_credentials(
+        credentials = filter_vault_credentials(
             vault_bundle=vault_bundle or {},
             required_keys=module_cls.required_credentials,
             optional_keys=module_cls.optional_credentials,
         )
-    return resolve_credentials(
-        source=cred_cfg.source,
-        required_keys=module_cls.required_credentials,
-        file_path=cred_cfg.path,
-        strict_permissions=cred_cfg.strict_permissions,
-        optional_keys=module_cls.optional_credentials,
-    )
+    else:
+        credentials = resolve_credentials(
+            source=cred_cfg.source,
+            required_keys=module_cls.required_credentials,
+            file_path=cred_cfg.path,
+            strict_permissions=cred_cfg.strict_permissions,
+            optional_keys=module_cls.optional_credentials,
+        )
+    # Before the module is built with them: an init or startup error that quotes one is
+    # then redacted in the ops log, in scoped_mcp_status and in tool errors. Secrets-file
+    # values otherwise reach no redaction set (env and Vault values mostly already do).
+    add_redaction_values({f"credential:{k}": v for k, v in credentials.items()})
+    return credentials
 
 
 def _split_failed_by_optional(module_health: dict, optional_modules: set[str]) -> tuple[dict, dict]:
@@ -195,33 +201,39 @@ async def _alert_optional_module_transitions(
         )
 
 
-def _health_error(exc: BaseException, agent_id: str, secrets_path: str | None = None) -> str:
+# A URL's query string, up to whitespace, a quote or a fragment. Tokens ride in it.
+_URL_QUERY_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://[^\s?#'\"]*)\?[^\s#'\"]*")
+
+
+def _screen_status_text(text: str, agent_id: str) -> str:
+    """Error text as scoped_mcp_status may show it: screened, then URL queries removed."""
+    screened = screen_reported_text(text, "scoped_mcp_status", agent_id)
+    return _URL_QUERY_RE.sub(r"\1?<query removed>", screened)
+
+
+def _health_error(exc: BaseException, agent_id: str) -> str:
     """``module_health[name]["error"]`` for ``exc``: what scoped_mcp_status may show an agent.
 
-    ``f"{type}: {message}"``, the message screened like any other text from outside
-    scoped-mcp that reaches an agent: response filter, known secret values, URL userinfo.
-    The status tool returns it to the agent, and the message can quote an upstream, a
-    dependency URL with its credentials, or a value the broker holds. The ops log keeps
-    the unscreened form; the health file and alerts keep only the type.
-
-    A secrets-file parse error is reduced to its class and the file path: PyYAML quotes
-    the offending line, and secrets-file values are not in the by-value redaction set.
+    ``f"{type}: {message}"``, the message screened like other text from outside
+    scoped-mcp that reaches an agent: the response filter; the by-value set (secret-named
+    env vars, the manifest's ${VAR} values, Vault values, every credential handed to a
+    module); URL userinfo; and URL query strings. A secret in none of those, and not
+    matched by a filter pattern, is not caught. The ops log keeps the unscreened form;
+    the health file and alerts keep only the type.
     """
     name = type(exc).__name__
-    if isinstance(exc, CredentialError) and isinstance(exc.__cause__, yaml.YAMLError):
-        return f"{name}: Failed to parse secrets file '{secrets_path or '<secrets file>'}'"
     try:
         text = str(exc)
     except Exception:
         return name
-    return f"{name}: {screen_reported_text(text, 'scoped_mcp_status', agent_id)}"
+    return f"{name}: {_screen_status_text(text, agent_id)}"
 
 
 def _screen_health_string(error: str, agent_id: str) -> str:
     """``_health_error`` for an error already stored as ``"Type: message"`` text."""
     name, sep, text = error.partition(":")
     if not sep:
-        return error
+        return _screen_status_text(error, agent_id)
     return f"{name}: {screen_reported_text(text.strip(), 'scoped_mcp_status', agent_id)}"
 
 
@@ -1260,7 +1272,7 @@ def build_server(
             ops.error("module_init_failed", module=module_name, error=err)
             module_health[module_name] = {
                 "status": "failed_init",
-                "error": _health_error(exc, agent_ctx.agent_id, manifest.credentials.path),
+                "error": _health_error(exc, agent_ctx.agent_id),
             }
             continue
         # Expose the manifest key to mcp_proxy for pre-call hook lookups.
@@ -1316,7 +1328,7 @@ def build_server(
         except Exception as exc:
             module_health[module_name] = {
                 "status": "failed_init",
-                "error": _health_error(exc, agent_ctx.agent_id, manifest.credentials.path),
+                "error": _health_error(exc, agent_ctx.agent_id),
             }
             raise
 

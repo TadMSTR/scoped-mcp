@@ -113,7 +113,15 @@ def _from_file(
     try:
         raw: Any = yaml.safe_load(path.read_text())
     except yaml.YAMLError as e:
-        raise CredentialError(f"Failed to parse secrets file '{file_path}': {e}") from e
+        # Never PyYAML's text: it quotes the offending line, which can hold a secret, and
+        # this message reaches the ops log and scoped_mcp_status. The class and the
+        # position are enough to find the mistake. `from None` keeps the quoting
+        # exception off the chain too.
+        mark = getattr(e, "problem_mark", None) or getattr(e, "context_mark", None)
+        where = f" at line {mark.line + 1}, column {mark.column + 1}" if mark else ""
+        raise CredentialError(
+            f"Failed to parse secrets file '{file_path}': {type(e).__name__}{where}"
+        ) from None
 
     if not isinstance(raw, dict):
         raise CredentialError(f"Secrets file '{file_path}' must be a YAML mapping at the top level")

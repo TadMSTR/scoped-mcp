@@ -9,6 +9,7 @@ tool-call path, or (from a secrets-file parse error) the secret line itself.
 from __future__ import annotations
 
 import asyncio
+import re
 from typing import Any, ClassVar
 from unittest.mock import AsyncMock, patch
 
@@ -204,7 +205,44 @@ async def test_secrets_file_parse_error_never_reaches_status(
     entry = (await _status(server))["modules"]["mod"]
     assert entry["status"] == "failed_init"
     assert token[:12] not in entry["error"]
-    assert entry["error"] == f"CredentialError: Failed to parse secrets file '{secrets}'"
+    assert entry["error"].startswith(f"CredentialError: Failed to parse secrets file '{secrets}': ")
+    assert re.search(r": ScannerError at line \d+, column \d+$", entry["error"])
+
+
+async def test_secrets_file_parse_error_never_reaches_the_ops_log(
+    agent_ctx: AgentContext, tmp_path: Any
+) -> None:
+    """The ops log carries the same position-only message: no line of the file."""
+    import structlog
+
+    secrets = tmp_path / "secrets.yml"
+    token = "glpat-" + "T" * 20
+    secrets.write_text(f"GITEA_TOKEN: '{token}\nOTHER_KEY: x\n")
+    secrets.chmod(0o600)
+
+    class _NeedsCreds(ToolModule):
+        name: ClassVar[str] = "needs"
+        scoping = None
+        required_credentials: ClassVar[list[str]] = ["GITEA_TOKEN"]
+
+    manifest = Manifest.model_validate(
+        {
+            "agent_type": "test",
+            "credentials": {"source": "file", "path": str(secrets)},
+            "modules": {"mod": {"type": "needs", "config": {}}},
+        }
+    )
+    with (
+        patch(
+            "scoped_mcp.registry._discover_module_classes",
+            return_value=({"needs": _NeedsCreds}, {}),
+        ),
+        structlog.testing.capture_logs() as logs,
+    ):
+        build_server(agent_ctx, manifest)
+    (failed,) = [r for r in logs if r["event"] == "module_init_failed"]
+    assert token[:10] not in failed["error"]
+    assert re.search(r": ScannerError at line \d+, column \d+$", failed["error"])
 
 
 @pytest.mark.usefixtures("_filters")
@@ -234,3 +272,152 @@ async def test_selfheal_retry_error_is_redacted(agent_ctx: AgentContext) -> None
     error = (await _status(server))["modules"]["mod"]["error"]
     assert error.startswith("ValueError: retry failed")
     assert KNOWN_SECRET not in error and FILTERED not in error
+
+
+# ── Fail-closed screening, and the failed_import path ─────────────────────────
+
+
+class _RaisingFilter:
+    def filter_response(self, text: Any, source: str, agent_id: str) -> Any:
+        raise RuntimeError(f"filter broke on {text}")
+
+
+class _NonStrFilter:
+    def filter_response(self, text: Any, source: str, agent_id: str) -> Any:
+        return {"not": "a string"}
+
+
+@pytest.mark.parametrize(
+    ("filt", "error"), [(_RaisingFilter(), "RuntimeError"), (_NonStrFilter(), "returned dict")]
+)
+def test_a_failing_filter_withholds_the_text_and_says_so_once(
+    filt: Any, error: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import structlog
+
+    from scoped_mcp import audit
+
+    monkeypatch.setattr(audit, "_screening_failure_logged", {})
+    configure_audit(response_filter=filt)
+    try:
+        with structlog.testing.capture_logs() as logs:
+            first = audit.screen_reported_text(f"key {FILTERED}", "src", "test-agent")
+            second = audit.screen_reported_text("plain", "src", "test-agent")
+    finally:
+        configure_audit(response_filter=None)
+    assert first == second == audit.WITHHELD_TEXT
+    failures = [r for r in logs if r["event"] == "response_filter_failed"]
+    assert failures == [{"event": "response_filter_failed", "error": error, "log_level": "warning"}]
+    assert FILTERED not in str(logs)
+
+
+@pytest.mark.usefixtures("_filters")
+@pytest.mark.parametrize(
+    ("stored", "expected"),
+    [
+        (f"ImportError: no module named {FILTERED}", "ImportError: no module named "),
+        (f"bare text {FILTERED}", "bare text "),
+    ],
+)
+async def test_failed_import_error_is_screened(
+    agent_ctx: AgentContext, stored: str, expected: str
+) -> None:
+    with patch(
+        "scoped_mcp.registry._discover_module_classes", return_value=({}, {"raises": stored})
+    ):
+        server = build_server(agent_ctx, _manifest())
+    entry = (await _status(server))["modules"]["mod"]
+    assert entry["status"] == "failed_import"
+    assert entry["error"].startswith(expected)
+    assert FILTERED not in entry["error"]
+
+
+# ── Credentials handed to a module, URL query strings, the secrets-file path ──
+
+
+def _secrets_manifest(path: Any, module_type: str = "needs") -> Manifest:
+    return Manifest.model_validate(
+        {
+            "agent_type": "test",
+            "credentials": {"source": "file", "path": str(path)},
+            "modules": {"mod": {"type": module_type, "config": {}}},
+        }
+    )
+
+
+async def test_a_secrets_file_credential_quoted_by_init_is_redacted(
+    agent_ctx: AgentContext, tmp_path: Any
+) -> None:
+    import structlog
+
+    token = "plain-" + "credential-value-4242"  # not token-shaped: no pattern would catch it
+    secrets = tmp_path / "secrets.yml"
+    secrets.write_text(f"SERVICE_KEY: {token}\n")
+    secrets.chmod(0o600)
+
+    class _Quotes(ToolModule):
+        name: ClassVar[str] = "quotes"
+        scoping = None
+        required_credentials: ClassVar[list[str]] = ["SERVICE_KEY"]
+
+        def __init__(self, agent_ctx: Any, credentials: dict, config: dict) -> None:
+            super().__init__(agent_ctx, credentials, config)
+            raise ValueError(f"login refused for key {credentials['SERVICE_KEY']}")
+
+    configure_value_redaction(environ={})
+    with (
+        patch(
+            "scoped_mcp.registry._discover_module_classes", return_value=({"quotes": _Quotes}, {})
+        ),
+        structlog.testing.capture_logs() as logs,
+    ):
+        server = build_server(agent_ctx, _secrets_manifest(secrets, "quotes"))
+    error = (await _status(server))["modules"]["mod"]["error"]
+    assert error.startswith("ValueError: login refused for key ")
+    assert token not in error
+    assert "<redacted-value:credential:SERVICE_KEY>" in error
+    # Redaction runs in the log sinks, not in capture_logs: the ops line keeps the detail.
+    assert any(r["event"] == "module_init_failed" for r in logs)
+    from scoped_mcp.audit import _redact_values
+
+    assert token not in _redact_values(f"x {token} y")
+
+
+@pytest.mark.usefixtures("_filters")
+async def test_url_query_strings_never_reach_status(agent_ctx: AgentContext) -> None:
+    query_token = "q" + "uerytoken-9876"
+    message = (
+        f"Client error '403 Forbidden' for url 'https://api.test/v1/items?api_key={query_token}"
+        "&page=2#frag'"
+    )
+    with patch(
+        "scoped_mcp.registry._discover_module_classes",
+        return_value=({"raises": _raising_module(message)}, {}),
+    ):
+        server = build_server(agent_ctx, _manifest())
+    error = (await _status(server))["modules"]["mod"]["error"]
+    assert query_token not in error
+    assert "https://api.test/v1/items?<query removed>#frag" in error
+    assert "403 Forbidden" in error
+
+
+@pytest.mark.usefixtures("_filters")
+async def test_secrets_file_path_in_a_parse_error_is_screened(
+    agent_ctx: AgentContext, tmp_path: Any
+) -> None:
+    secrets = tmp_path / f"{FILTERED}.yml"
+    secrets.write_text("KEY: 'unclosed\n")
+    secrets.chmod(0o600)
+
+    class _NeedsCreds(ToolModule):
+        name: ClassVar[str] = "needs"
+        scoping = None
+        required_credentials: ClassVar[list[str]] = ["KEY"]
+
+    with patch(
+        "scoped_mcp.registry._discover_module_classes", return_value=({"needs": _NeedsCreds}, {})
+    ):
+        server = build_server(agent_ctx, _secrets_manifest(secrets))
+    error = (await _status(server))["modules"]["mod"]["error"]
+    assert error.startswith("CredentialError: Failed to parse secrets file")
+    assert FILTERED not in error

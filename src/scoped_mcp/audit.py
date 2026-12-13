@@ -303,7 +303,6 @@ def configure_value_redaction(
     env and the manifest names again. Returns how many distinct values are redacted, the
     one thing about the set that may be logged.
     """
-    global _value_redaction
     env = os.environ if environ is None else environ
     wanted = (
         {n for n, v in env.items() if _name_holds_secret(n) or _url_has_userinfo(v)}
@@ -311,22 +310,42 @@ def configure_value_redaction(
         | set(extra_names)
     )
     names: dict[str, str] = {}
-
-    def _add(value: object, label: str) -> None:
-        if not isinstance(value, str) or not value or not _is_redactable_value(value):
-            return
-        names.setdefault(value, label)
-        # The same secret as repr() and JSON escape it (doubled backslashes, escaped
-        # quotes, \xNN / \uNNNN). Either form is trivially reversed, so match it too.
-        for escaped in (repr(value)[1:-1], json.dumps(value)[1:-1]):
-            if escaped != value:
-                names.setdefault(escaped, label)
-
     # Sorted so that two names sharing a value always report the same one.
     for name in sorted(wanted):
-        _add(env.get(name), name)
+        _add_redaction_value(names, env.get(name), name)
     for label in sorted(extra_values or {}):
-        _add((extra_values or {})[label], label)
+        _add_redaction_value(names, (extra_values or {})[label], label)
+    return _compile_value_redaction(names)
+
+
+def add_redaction_values(values: Mapping[str, str]) -> int:
+    """Add secrets resolved after ``configure_value_redaction`` to the current set.
+
+    For the credentials each module is handed (secrets file, env or Vault), which are
+    only resolved as modules are built. A value already in the set keeps its label. A
+    later ``configure_value_redaction`` rebuilds from scratch and drops these. Returns
+    the new count of redacted values.
+    """
+    current = _value_redaction
+    names = dict(current[1]) if current is not None else {}
+    for label in sorted(values):
+        _add_redaction_value(names, values[label], label)
+    return _compile_value_redaction(names)
+
+
+def _add_redaction_value(names: dict[str, str], value: object, label: str) -> None:
+    if not isinstance(value, str) or not value or not _is_redactable_value(value):
+        return
+    names.setdefault(value, label)
+    # The same secret as repr() and JSON escape it (doubled backslashes, escaped
+    # quotes, \xNN / \uNNNN). Either form is trivially reversed, so match it too.
+    for escaped in (repr(value)[1:-1], json.dumps(value)[1:-1]):
+        if escaped != value:
+            names.setdefault(escaped, label)
+
+
+def _compile_value_redaction(names: dict[str, str]) -> int:
+    global _value_redaction
     if not names:
         _value_redaction = None
         return 0
@@ -790,12 +809,35 @@ def screen_reported_text(text: str, source: str, agent_id: str, *, patterns: boo
     if _response_filter is not None:
         try:
             filtered = _response_filter.filter_response(text, source, agent_id)
-        except Exception:
+        except Exception as exc:
+            log_screening_failure("response_filter_failed", type(exc).__name__)
             return WITHHELD_TEXT
         if not isinstance(filtered, str):
+            log_screening_failure("response_filter_failed", f"returned {type(filtered).__name__}")
             return WITHHELD_TEXT
         text = filtered
     return _redact_string(text) if patterns else _redact_error_text(text)
+
+
+#: Seconds between two ops-log lines for the same screening failure.
+SCREENING_FAILURE_LOG_INTERVAL = 60.0
+_screening_failure_logged: dict[str, float] = {}
+
+
+def log_screening_failure(event: str, error: str) -> None:
+    """Record, at most once a minute per ``event``, that screening failed closed.
+
+    Failing closed withholds text, which reads like a block-rule match or plain missing
+    telemetry. This line is the operator's way to tell them apart. ``error`` is a class
+    name or a type description, never the text that failed to screen.
+    """
+    now = time.monotonic()
+    last = _screening_failure_logged.get(event)
+    if last is not None and now - last < SCREENING_FAILURE_LOG_INTERVAL:
+        return
+    _screening_failure_logged[event] = now
+    with contextlib.suppress(Exception):
+        get_ops_logger().warning(event, error=error)
 
 
 def _redact_error_text(text: str) -> str:

@@ -105,3 +105,16 @@ async def test_completed_and_failed_calls_are_unchanged() -> None:
     events = [r["event"] for r in logs]
     assert "tool_call" in events and "tool_error" in events
     assert "tool_cancelled" not in events
+
+
+async def test_cancelled_call_emits_nothing_when_bus_emit_is_off(tmp_path: Path) -> None:
+    """The comms dir alone is not consent to emit: agent_bus_emit gates it."""
+    configure_audit(agent_bus_emit=False, agent_bus_comms_dir=str(tmp_path))
+    try:
+        logs, _ = await _start_and_cancel()
+        for _ in range(20):
+            await asyncio.sleep(0.01)
+    finally:
+        configure_audit()
+    assert any(r["event"] == "tool_cancelled" for r in logs)
+    assert not (tmp_path / "logs").exists() or not list((tmp_path / "logs").iterdir())

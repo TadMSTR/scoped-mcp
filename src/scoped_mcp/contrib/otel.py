@@ -41,7 +41,7 @@ import structlog
 from opentelemetry import trace
 from opentelemetry.trace import Status, StatusCode
 
-from ..audit import _MAX_ARG_LEN, screen_reported_text
+from ..audit import _MAX_ARG_LEN, log_screening_failure, screen_reported_text
 from ..session import read_run_identity
 
 _TRACER_NAME = "scoped_mcp"
@@ -57,6 +57,22 @@ def _span_text(text: str, source: str, *, limit: int | None = _MAX_ARG_LEN) -> s
     if limit is not None and len(screened) > limit:
         return screened[:limit] + "...[truncated]"
     return screened
+
+
+def _bounded_attributes(attributes: Any, dropped: int) -> Any:
+    from opentelemetry.attributes import BoundedAttributes
+
+    bounded = BoundedAttributes(attributes=attributes, extended_attributes=True)
+    bounded.dropped = dropped
+    return bounded
+
+
+def _bounded_list(items: Any, dropped: int) -> Any:
+    from opentelemetry.sdk.util import BoundedList
+
+    bounded = BoundedList.from_seq(None, items)
+    bounded.dropped = dropped
+    return bounded
 
 
 class RedactingSpanExporter:
@@ -103,25 +119,30 @@ class RedactingSpanExporter:
                         attrs["exception.stacktrace"] = _span_text(
                             str(attrs["exception.stacktrace"]), span.name, limit=None
                         )
+                    attrs = _bounded_attributes(attrs, event.dropped_attributes)
                     event = Event(event.name, attrs, event.timestamp)
                 events.append(event)
+            # The SDK reports a dropped count only from its own bounded containers; the
+            # plain sequences the accessors return would export every count as 0.
             return ReadableSpan(
                 name=span.name,
                 context=span.context,
                 parent=span.parent,
                 resource=span.resource,
-                attributes=span.attributes,
-                events=events,
-                links=span.links,
+                attributes=_bounded_attributes(span.attributes, span.dropped_attributes),
+                events=_bounded_list(events, span.dropped_events),
+                links=_bounded_list(span.links, span.dropped_links),
                 kind=span.kind,
                 status=status,
                 start_time=span.start_time,
                 end_time=span.end_time,
                 instrumentation_scope=span.instrumentation_scope,
             )
-        except Exception:
+        except Exception as exc:
             # Never export what could not be screened: the span survives, its text does not.
             from opentelemetry.sdk.trace import ReadableSpan
+
+            log_screening_failure("otel_span_screen_failed", type(exc).__name__)
 
             return ReadableSpan(
                 name=span.name,
