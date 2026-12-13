@@ -438,6 +438,42 @@ def test_url_query_stripping_is_linear(text: str) -> None:
     assert time.perf_counter() - start < 1.0
 
 
+@pytest.mark.parametrize(
+    ("stored", "kept"),
+    [
+        ("ImportError: load https://h.test/x?api_key={t}", "https://h.test/x?<query removed>"),
+        ("https://h.test/x?api_key={t}", "https://h.test/x?<query removed>"),
+        ("see https://h.test/x?k={t}: boom", "<query removed>"),
+    ],
+)
+async def test_failed_import_url_query_never_reaches_status(
+    agent_ctx: AgentContext, stored: str, kept: str
+) -> None:
+    query_token = "q" + "uerytoken-5150"
+    with patch(
+        "scoped_mcp.registry._discover_module_classes",
+        return_value=({}, {"raises": stored.format(t=query_token)}),
+    ):
+        server = build_server(agent_ctx, _manifest())
+    entry = (await _status(server))["modules"]["mod"]
+    assert entry["status"] == "failed_import"
+    assert query_token not in entry["error"]
+    assert kept in entry["error"]
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("x?https://h.test/x?k=v", "x?https://h.test/x?<query removed>"),
+        ("/cb?next=https://h.test/x?k=v#f", "/cb?next=https://h.test/x?<query removed>#f"),
+    ],
+)
+def test_url_query_after_an_earlier_question_mark_is_stripped(text: str, expected: str) -> None:
+    from scoped_mcp.registry import _screen_status_text
+
+    assert _screen_status_text(text, "test-agent") == expected
+
+
 def test_url_query_stripping_keeps_text_without_a_url_query() -> None:
     from scoped_mcp.registry import _screen_status_text
 

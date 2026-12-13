@@ -27,9 +27,10 @@ To be released as 1.23.0. Hardening of the `mcp_proxy` request path from a code 
   `refused_tools` in `scoped_mcp_status`). `referencing` is now a direct dependency.
 - **`scoped_mcp_status` returned module error text unscreened.** A module's startup,
   discovery or self-heal error is now stored only after the agent-facing screening: the
-  response filter, known secret values, URL userinfo and URL query strings. Every
+  response filter, known secret values, URL userinfo and URL query strings. Each
   credential handed to a module (from a secrets file, the environment or Vault) is added to
-  the known values, so tool errors and log lines redact it too. A secrets-file parse error
+  the known values, so tool errors and log lines redact it too, if it is 12 characters or
+  longer and not all digits, as for the other known values. A secrets-file parse error
   now names only the parser's error class and the line and column, never the line itself,
   in the ops log as well. The ops log keeps the rest of the text, and the health file and
   alerts keep the class only, as before. A tool-name collision now names the

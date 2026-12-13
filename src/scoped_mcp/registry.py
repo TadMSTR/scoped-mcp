@@ -212,8 +212,12 @@ def _strip_url_query(match: re.Match[str]) -> str:
     scheme characters, which is quadratic in the length of upstream error text.
     """
     run = match.group(0)
-    query = run.find("?")
-    if query == -1 or "://" not in run[:query]:
+    scheme = run.find("://")
+    if scheme == -1:
+        return run
+    # The first "?" after the scheme: one before it belongs to text ahead of the URL.
+    query = run.find("?", scheme)
+    if query == -1:
         return run
     fragment = run.find("#", query)
     rest = run[fragment:] if fragment != -1 else ""
@@ -232,8 +236,9 @@ def _health_error(exc: BaseException, agent_id: str) -> str:
     ``f"{type}: {message}"``, the message screened like other text from outside
     scoped-mcp that reaches an agent: the response filter; the by-value set (secret-named
     env vars, the manifest's ${VAR} values, Vault values, every credential handed to a
-    module); URL userinfo; and URL query strings. A secret in none of those, and not
-    matched by a filter pattern, is not caught. The ops log keeps the unscreened form;
+    module; each only at 12 characters or more and not all digits); URL userinfo; and URL
+    query strings. A secret in none of those, and not matched by a filter pattern, is not
+    caught. The ops log keeps the unscreened form;
     the health file and alerts keep only the type.
     """
     name = type(exc).__name__
@@ -245,11 +250,15 @@ def _health_error(exc: BaseException, agent_id: str) -> str:
 
 
 def _screen_health_string(error: str, agent_id: str) -> str:
-    """``_health_error`` for an error already stored as ``"Type: message"`` text."""
-    name, sep, text = error.partition(":")
-    if not sep:
+    """``_health_error`` for an error already stored as ``"Type: message"`` text.
+
+    Split on ``": "``, not ``":"``, so a URL is not split at its scheme. The type is kept
+    unscreened only when it is a dotted name; anything else is screened whole.
+    """
+    name, sep, text = error.partition(": ")
+    if not sep or not name.replace(".", "_").isidentifier():
         return _screen_status_text(error, agent_id)
-    return f"{name}: {screen_reported_text(text.strip(), 'scoped_mcp_status', agent_id)}"
+    return f"{name}: {_screen_status_text(text.strip(), agent_id)}"
 
 
 def _redact_module_errors(module_health: dict) -> dict:
