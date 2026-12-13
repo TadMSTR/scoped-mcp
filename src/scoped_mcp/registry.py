@@ -201,7 +201,6 @@ async def _alert_optional_module_transitions(
         )
 
 
-# A URL's query string, up to whitespace, a quote or a fragment. Tokens ride in it.
 # A run of text up to whitespace or a quote: where a URL in error text ends.
 _URL_TOKEN_RE = re.compile(r"[^\s'\"]+")
 
