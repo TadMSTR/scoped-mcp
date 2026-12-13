@@ -735,8 +735,9 @@ def _agent_facing_error(exc: Exception, tool_name: str, agent_id: str) -> Except
     FastMCP sends a tool exception's text to the client, so text that did not come from
     scoped-mcp itself is screened here, on the one path every tool call takes.
 
-    - ``UpstreamToolError`` (an upstream ``isError`` result, from mcp_proxy): the upstream
-      text goes through the same response filter as a success result. A ``block`` rule
+    - ``UpstreamToolError`` (from mcp_proxy: an upstream ``isError`` result, a JSON-RPC
+      error, or any other client exception that is not a transport or httpx error): the
+      upstream text goes through the same response filter as a success result. A ``block`` rule
       raises its own error from here, so the upstream text never reaches the agent.
     - httpx errors: ``str(HTTPStatusError)`` carries the request URL, which is the
       credential for a webhook module (code review bf70804095cc332e). Only the method and

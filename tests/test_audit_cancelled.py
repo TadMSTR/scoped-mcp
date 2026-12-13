@@ -39,7 +39,7 @@ async def _start_and_cancel(tmp_path: Path | None = None) -> tuple[list[dict], B
         task.cancel()
         try:
             await task
-        except BaseException as exc:
+        except asyncio.CancelledError as exc:
             raised = exc
         else:  # pragma: no cover
             raise AssertionError("the cancelled call returned")

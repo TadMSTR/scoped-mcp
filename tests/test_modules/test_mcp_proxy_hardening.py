@@ -279,6 +279,30 @@ async def test_call_during_a_reconnect_waits_for_it_instead_of_spawning() -> Non
     assert MockClient.call_count == 1
 
 
+async def test_call_in_flight_on_a_retired_client_reconnects() -> None:
+    """A retired client (timeout) is not a failed reconnect: its peers reconnect."""
+    mod = await asyncio.to_thread(_module, _STDIO, [_tool("log_event")])
+    with patch("scoped_mcp.modules.mcp_proxy.Client", return_value=_dead_client()):
+        await mod.startup()
+    generation = mod._client_generation
+    await mod._retire_persistent(generation)
+    fresh = _client([_tool("log_event")])
+    with patch("scoped_mcp.modules.mcp_proxy.Client", return_value=fresh):
+        client = await mod._reconnect_persistent(generation)
+    assert client is fresh
+
+
+def test_schema_too_deep_to_walk_refuses_the_tool_instead_of_failing_discovery() -> None:
+    deep: dict = {"type": "object"}
+    node = deep
+    for _ in range(5000):
+        node["properties"] = {"a": {"type": "object"}}
+        node = node["properties"]["a"]
+    mod = _module({"url": "http://u.test/mcp"}, [_tool("deep", deep), _tool("ok")])
+    assert [m.__name__ for m in mod.get_tool_methods(mode=None)] == ["ok"]
+    assert mod.tool_inventory(include_names=True)["refused_tools"] == ["deep"]
+
+
 # ── D5: collection-shaped config keys ─────────────────────────────────────────
 
 

@@ -37,7 +37,7 @@ from scoped_mcp.contrib.response_filter import ResponseFilter
 from scoped_mcp.identity import AgentContext
 from scoped_mcp.modules.mcp_proxy import McpProxyModule
 
-KNOWN_SECRET = "known-secret-value-0123"
+KNOWN_SECRET = "known-secret-" + "value-0123"
 GH_TOKEN = "ghp_" + "A" * 36
 FILTERED = "sk-" + "w" * 24
 
@@ -140,9 +140,12 @@ async def test_upstream_is_error_text_is_redacted_in_the_client_span(
 
 async def test_client_exception_event_is_redacted(exporter: InMemorySpanExporter) -> None:
     tracer = trace.get_tracer("third-party")
-    with pytest.raises(RuntimeError):
-        with tracer.start_as_current_span("raw"):
-            raise RuntimeError(f"Client failed to connect: https://u:{KNOWN_SECRET}@h/ {GH_TOKEN}")
+
+    def _connect() -> None:
+        raise RuntimeError(f"Client failed to connect: https://u:{KNOWN_SECRET}@h/ {GH_TOKEN}")
+
+    with pytest.raises(RuntimeError), tracer.start_as_current_span("raw"):
+        _connect()
     (span,) = exporter.get_finished_spans()
     text = _all_text([span])
     _assert_clean(text)

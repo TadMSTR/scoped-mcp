@@ -18,7 +18,8 @@ class ScopeViolation(Exception):
 
 
 class UpstreamToolError(Exception):
-    """Raised by mcp_proxy when an upstream tool returns an ``isError`` result.
+    """Raised by mcp_proxy for upstream error text: an ``isError`` result, a JSON-RPC
+    error response, or another client exception that may quote upstream data.
 
     The upstream's message is kept in ``upstream_text``, not in the exception's ``str()``.
     ``@audited`` runs it through the response filter before anything reaches the agent;

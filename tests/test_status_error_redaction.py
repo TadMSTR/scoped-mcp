@@ -23,8 +23,9 @@ from scoped_mcp.manifest import Manifest
 from scoped_mcp.modules._base import ToolModule
 from scoped_mcp.registry import build_server
 
-KNOWN_SECRET = "hunter2-known-secret-value"
-PASSWORD = "p4ssw0rd-in-a-url"
+# Built at runtime: fake values, kept out of secret scanners as literals.
+KNOWN_SECRET = "hunter2-" + "known-secret-value"
+PASSWORD = "p4ssw0rd-" + "in-a-url"
 FILTERED = "sk-" + "z" * 24
 
 _REDACT = {
@@ -41,6 +42,7 @@ def _raising_module(message: str) -> type[ToolModule]:
         required_credentials: ClassVar[list[str]] = []
 
         def __init__(self, agent_ctx: Any, credentials: dict, config: dict) -> None:
+            super().__init__(agent_ctx, credentials, config)
             raise ValueError(message)
 
     return _Raises

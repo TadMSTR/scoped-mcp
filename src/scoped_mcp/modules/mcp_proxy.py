@@ -255,8 +255,12 @@ def _needs_remote_ref(schema: dict[str, Any]) -> bool:
         resolver = referencing.Registry(retrieve=_record).resolver_with_root(root)
         _walk_refs(resolver, root)
     except Exception:
-        # Too odd to walk: fall back to the text of the refs.
-        return bool(attempted) or _has_non_fragment_ref(schema)
+        # Too odd to walk: fall back to the text of the refs. Too deep for that as well:
+        # refuse it, rather than let one tool's schema fail the module's discovery.
+        try:
+            return bool(attempted) or _has_non_fragment_ref(schema)
+        except RecursionError:
+            return True
     return bool(attempted)
 
 
@@ -512,6 +516,10 @@ class McpProxyModule(ToolModule):
         # it can tell "someone already handled my failure" from "this is still my
         # failure", whatever the client attribute holds now.
         self._client_generation: int = 0
+        # True only while the last reconnect attempt failed. "No client" alone is ambiguous:
+        # a client retired after a timeout also leaves none, and its in-flight callers
+        # should reconnect, not be told a reconnect failed.
+        self._reconnect_failed: bool = False
 
         # {upstream_tool_name: inputSchema_dict | None} — populated at discovery, refreshed
         # on stdio reconnect via _refresh_schemas(). Used by proxy_call to validate arguments
@@ -743,11 +751,13 @@ class McpProxyModule(ToolModule):
         """
         async with self._reconnect_lock:
             if self._client_generation != failed_generation:
-                if self._persistent_client is None:
+                if self._persistent_client is not None:
+                    return self._persistent_client
+                if self._reconnect_failed:
                     raise UpstreamUnavailable(
                         "mcp_proxy: the stdio upstream is not connected (reconnect failed)"
                     )
-                return self._persistent_client
+                # Retired (call_timeout), not failed: this caller makes the attempt.
             self._client_generation += 1
             old = self._client_handle
             self._client_handle = None
@@ -760,6 +770,7 @@ class McpProxyModule(ToolModule):
             try:
                 client = await handle.__aenter__()
             except Exception as exc:
+                self._reconnect_failed = True
                 _log.warning(
                     "mcp_proxy_reconnect_failed", module=self.name, error=type(exc).__name__
                 )
@@ -773,6 +784,7 @@ class McpProxyModule(ToolModule):
                 self._client_generation += 1
             self._client_handle = handle
             self._persistent_client = client
+            self._reconnect_failed = False
             await self._refresh_schemas_from_client(client)
             return client
 
@@ -790,6 +802,7 @@ class McpProxyModule(ToolModule):
             old = self._client_handle
             self._client_handle = None
             self._persistent_client = None
+            self._reconnect_failed = False
             _log.warning("mcp_proxy_client_retired", module=self.name, reason="call_timeout")
             if old is not None:
                 with contextlib.suppress(Exception):
