@@ -128,6 +128,7 @@ Required credentials: none (upstream credentials stay in the upstream service)
 from __future__ import annotations
 
 import asyncio
+import collections
 import contextlib
 import functools
 import inspect
@@ -253,7 +254,7 @@ def _needs_remote_ref(schema: dict[str, Any]) -> bool:
         )
         root = spec.create_resource(schema)
         resolver = referencing.Registry(retrieve=_record).resolver_with_root(root)
-        _walk_refs(resolver, root)
+        _walk_refs(resolver, root, spec)
     except Exception:
         # Too odd to walk: fall back to the text of the refs. Too deep for that as well:
         # refuse it, rather than let one tool's schema fail the module's discovery.
@@ -264,17 +265,27 @@ def _needs_remote_ref(schema: dict[str, Any]) -> bool:
     return bool(attempted)
 
 
-def _walk_refs(resolver: Any, resource: referencing.Resource) -> None:
-    """Look up every ref in ``resource`` and its subresources; failures are ignored."""
+def _walk_refs(resolver: Any, resource: referencing.Resource, spec: Any) -> None:
+    """Look up every ref in ``resource`` and its subresources; failures are ignored.
+
+    ``spec`` is the dialect in force: the root's, or a subschema's own ``$schema``.
+    """
     contents = resource.contents
     if isinstance(contents, dict):
-        for key in ("$ref", "$dynamicRef"):
+        if isinstance(contents.get("$schema"), str):
+            spec = referencing.jsonschema.specification_with(contents["$schema"], default=spec)
+        # $dynamicRef is a keyword only in 2020-12. In an older dialect it is an unknown
+        # key the validator ignores, so it must not get the tool refused.
+        keys = ("$ref", "$dynamicRef")
+        if spec is not referencing.jsonschema.DRAFT202012:
+            keys = ("$ref",)
+        for key in keys:
             ref = contents.get(key)
             if isinstance(ref, str):
                 with contextlib.suppress(referencing.exceptions.Unresolvable):
                     resolver.lookup(ref)
     for sub in resource.subresources():
-        _walk_refs(resolver.in_subresource(sub), sub)
+        _walk_refs(resolver.in_subresource(sub), sub, spec)
 
 
 def _has_non_fragment_ref(node: Any) -> bool:
@@ -520,6 +531,10 @@ class McpProxyModule(ToolModule):
         # a client retired after a timeout also leaves none, and its in-flight callers
         # should reconnect, not be told a reconnect failed.
         self._reconnect_failed: bool = False
+        # Generations retired by a call_timeout. A call that was in flight on one of them
+        # was delivered, so it must not be retried or blamed on the upstream. Only recent
+        # ones can still have a call in flight.
+        self._retired_generations: collections.deque[int] = collections.deque(maxlen=64)
 
         # {upstream_tool_name: inputSchema_dict | None} — populated at discovery, refreshed
         # on stdio reconnect via _refresh_schemas(). Used by proxy_call to validate arguments
@@ -793,11 +808,15 @@ class McpProxyModule(ToolModule):
 
         A stdio upstream that left one reply unanswered may be stuck, and its pipe still
         owes that reply. The next call reconnects instead of queueing behind it. A call
-        still in flight on the old pipe sees it close and takes the reconnect path.
+        still in flight on the old pipe has already been delivered and may have run, so
+        it is neither retried nor reported as upstream output: it fails with
+        ``UpstreamUnavailable`` saying the outcome is unknown (``_outcome_unknown``).
         """
         async with self._reconnect_lock:
             if self._client_generation != generation:
                 return  # already replaced
+            # Recorded before the pipe closes, so every caller it fails finds it here.
+            self._retired_generations.append(generation)
             self._client_generation += 1
             old = self._client_handle
             self._client_handle = None
@@ -807,6 +826,17 @@ class McpProxyModule(ToolModule):
             if old is not None:
                 with contextlib.suppress(Exception):
                     await old.__aexit__(None, None, None)
+
+    def _outcome_unknown(self, generation: int, tool: str) -> UpstreamUnavailable | None:
+        """The error for a stdio call whose client was retired under it, else None."""
+        if not self._command or generation not in self._retired_generations:
+            return None
+        _log.warning("mcp_proxy_call_outcome_unknown", module=self.name, tool=tool)
+        return UpstreamUnavailable(
+            f"mcp_proxy: the connection to the upstream was reset while {tool!r} was in "
+            "flight, after another call timed out. This call may have run upstream; "
+            "check before retrying it."
+        )
 
     def _identity_headers(self) -> dict[str, str]:
         """The forward_identity headers for the in-flight call; only valid values are sent.
@@ -1101,6 +1131,10 @@ class McpProxyModule(ToolModule):
             except Exception as exc:
                 if not _is_reconnectable(exc):
                     raise
+                # Retired by another call's timeout, not dead: this call was delivered.
+                unknown = self._outcome_unknown(generation, upstream_tool_name)
+                if unknown is not None:
+                    raise unknown from None
                 _log.warning(
                     "mcp_proxy_reconnect",
                     module=self.name,
@@ -1165,6 +1199,11 @@ class McpProxyModule(ToolModule):
                     f"{module._call_timeout:g}s"
                 ) from None
             except McpError as exc:
+                # The session closing under a call retired by another call's timeout
+                # raises this too; that is scoped-mcp's doing, not upstream output.
+                unknown = module._outcome_unknown(used[0], safe_name)
+                if unknown is not None:
+                    raise unknown from None
                 # A JSON-RPC error response to tools/call is the other form of upstream
                 # error text: the client session raises it, it is not an isError result.
                 # Same route as below, so @audited filters it.
@@ -1178,6 +1217,9 @@ class McpProxyModule(ToolModule):
                 # errors keep audit's URL-free text.
                 if _is_reconnectable(exc) or _is_httpx_error(exc):
                     raise
+                unknown = module._outcome_unknown(used[0], safe_name)
+                if unknown is not None:
+                    raise unknown from None
                 raise UpstreamToolError(_exception_text(exc)) from None
             if getattr(result, "is_error", False):
                 # raise_on_error=False on every call above: fastmcp's default raises

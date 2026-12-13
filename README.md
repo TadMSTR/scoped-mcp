@@ -579,7 +579,11 @@ never falls back to spawning a subprocess per call.
 proxied call, the stdio reconnect and retry included. A call over the limit returns a tool
 error, `upstream call to '<tool>' timed out after <n>s`, and logs `mcp_proxy_call_timeout`.
 On stdio the persistent client is then replaced on the next call rather than reused, since
-the old pipe still owes the timed-out reply. Unset, calls wait as long as the upstream takes.
+the old pipe still owes the timed-out reply. Any other call in flight on that client at the
+time has already reached the upstream, so it is not retried: it fails with `the connection to
+the upstream was reset while '<tool>' was in flight ... may have run upstream`, and logs
+`mcp_proxy_call_outcome_unknown`. Check before retrying a call that changes something.
+`call_timeout` must be a finite number above 0. Unset, calls wait as long as the upstream takes.
 Pick a value per upstream: one whose tools run long jobs needs a long one.
 
 ```yaml
@@ -592,7 +596,7 @@ modules:
 ```
 
 **Config shapes are enforced** (v1.23.0) — `tool_allowlist`, `tool_denylist` and `args` must
-be lists of strings and `env` a mapping of strings. Anything else is refused by
+be lists of strings, even when the key is present with no value, and `env` a mapping of strings. Anything else is refused by
 `scoped-mcp validate` and at load. A plain string there used to be read as its characters.
 
 **Upstream schemas** (v1.23.0) — argument validation never retrieves a `$ref` from outside

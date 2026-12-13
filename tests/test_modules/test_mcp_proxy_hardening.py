@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import http.server
+import sys
 import threading
 import time
 from collections.abc import Iterator
@@ -470,7 +471,9 @@ async def test_timeout_reaches_the_agent_as_scoped_mcp_text() -> None:
     assert "timed out after 0.2" in result.content[0].text
 
 
-@pytest.mark.parametrize("value", ["5", 0, -1, True, [1]])
+@pytest.mark.parametrize(
+    "value", ["5", 0, -1, True, [1], float("nan"), float("inf"), float("-inf"), 10**400]
+)
 def test_call_timeout_must_be_a_positive_number(value: Any) -> None:
     problems = validate_proxy_config({"url": "http://u.test/mcp", "call_timeout": value})
     assert any(p.startswith("call_timeout") for p in problems)
@@ -672,3 +675,176 @@ def test_upstream_text_helper_is_used_for_is_error_results() -> None:
         with pytest.raises(UpstreamToolError) as e:
             asyncio.run(_method(mod, "t")())
     assert e.value.upstream_text == "boom"
+
+
+# ── Round 1 audit: calls in flight on a retired client, config edges, dialects ─
+
+_INFLIGHT_SERVER = """
+import asyncio, sys
+from fastmcp import FastMCP
+
+mcp = FastMCP("inflight")
+MARKS = sys.argv[1]
+
+
+@mcp.tool()
+async def hang() -> str:
+    await asyncio.sleep(3600)
+    return "never"
+
+
+@mcp.tool()
+async def mark() -> str:
+    with open(MARKS, "a") as f:
+        f.write("ran\\n")
+    await asyncio.sleep(5)
+    return "marked"
+
+
+mcp.run()
+"""
+
+
+async def test_call_in_flight_when_another_times_out_is_reported_as_unknown_outcome(
+    tmp_path: Any,
+) -> None:
+    """A real stdio upstream: the second call reached it, so it is not an upstream error."""
+    server = tmp_path / "inflight_server.py"
+    server.write_text(_INFLIGHT_SERVER)
+    marks = tmp_path / "marks.txt"
+    config = {"command": sys.executable, "args": [str(server), str(marks)], "call_timeout": 2}
+    mod = await asyncio.to_thread(McpProxyModule, _ctx(), {}, config)
+    await mod.startup()
+    try:
+        hang = asyncio.create_task(_method(mod, "hang")())
+        await asyncio.sleep(1.0)
+        mark = asyncio.create_task(_method(mod, "mark")())
+        hung, marked = await asyncio.wait_for(
+            asyncio.gather(hang, mark, return_exceptions=True), 15
+        )
+        assert isinstance(hung, UpstreamTimeout), hung
+        assert isinstance(marked, UpstreamUnavailable), marked
+        assert not isinstance(marked, UpstreamToolError)
+        assert "may have run upstream" in str(marked)
+        await asyncio.sleep(0.5)
+        assert marks.read_text() == "ran\n"  # delivered once, never retried
+    finally:
+        await mod.shutdown()
+
+
+async def test_dead_pipe_on_a_retired_client_is_not_retried() -> None:
+    """The reconnectable form of the same failure must not replay the call either."""
+    gate = asyncio.Event()
+
+    async def _call(name: str, **_k: Any) -> Any:
+        if name == "hang":
+            await asyncio.sleep(3600)
+        await gate.wait()  # released when the old client is torn down
+        raise anyio.ClosedResourceError
+
+    old = _client([_tool("hang"), _tool("write")], call_tool=AsyncMock(side_effect=_call))
+
+    async def _exit(*_a: Any) -> None:
+        gate.set()
+
+    old.__aexit__ = AsyncMock(side_effect=_exit)
+    mod = await asyncio.to_thread(
+        _module, {**_STDIO, "call_timeout": 0.3}, [_tool("hang"), _tool("write")]
+    )
+    with patch("scoped_mcp.modules.mcp_proxy.Client", return_value=old):
+        await mod.startup()
+    fresh = _client([_tool("write")])
+    with patch("scoped_mcp.modules.mcp_proxy.Client", return_value=fresh):
+        hang = asyncio.create_task(_method(mod, "hang")())
+        await asyncio.sleep(0.1)
+        write = asyncio.create_task(_method(mod, "write")())
+        hung, wrote = await asyncio.wait_for(
+            asyncio.gather(hang, write, return_exceptions=True), _GUARD_SECONDS
+        )
+    assert isinstance(hung, UpstreamTimeout), hung
+    assert isinstance(wrote, UpstreamUnavailable), wrote
+    assert "may have run upstream" in str(wrote)
+    assert fresh.call_tool.call_count == 0
+
+
+async def test_a_dead_pipe_that_was_not_retired_still_reconnects_and_retries() -> None:
+    mod = await asyncio.to_thread(_module, _STDIO, [_tool("log_event")])
+    dead = _client([_tool("log_event")], call_tool=AsyncMock(side_effect=anyio.EndOfStream))
+    with patch("scoped_mcp.modules.mcp_proxy.Client", return_value=dead):
+        await mod.startup()
+    fresh = _client([_tool("log_event")])
+    with patch("scoped_mcp.modules.mcp_proxy.Client", return_value=fresh):
+        assert await _method(mod, "log_event")() == {"ok": True}
+    assert fresh.call_tool.call_count == 1
+
+
+@pytest.mark.parametrize("key", ["tool_denylist", "tool_allowlist", "args"])
+def test_a_list_key_present_with_no_value_is_refused(key: str) -> None:
+    problems = validate_proxy_config({"command": "/bin/upstream", key: None})
+    assert problems == [f"{key} must be a list of strings"]
+
+
+def test_scoped_mcp_validate_refuses_an_empty_denylist_key(tmp_path: Any) -> None:
+    import argparse
+
+    from scoped_mcp.server import _run_validate
+
+    path = tmp_path / "m.yml"
+    path.write_text(
+        "agent_type: test\n"
+        "modules:\n"
+        "  proxy:\n"
+        "    type: mcp_proxy\n"
+        "    config:\n"
+        "      url: http://u.test/mcp\n"
+        "      tool_denylist:\n"
+    )
+    with pytest.raises(SystemExit) as code:
+        _run_validate(argparse.Namespace(manifest=str(path)))
+    assert code.value.code == 1
+
+
+def _dynamic_ref_schema(dialect: str | None, base: str) -> dict:
+    schema: dict = {"type": "object", "properties": {"a": {"$dynamicRef": f"{base}/a"}}}
+    if dialect:
+        schema["$schema"] = dialect
+    return schema
+
+
+@pytest.mark.parametrize(
+    ("dialect", "refused"),
+    [
+        ("http://json-schema.org/draft-07/schema#", False),
+        ("https://json-schema.org/draft/2019-09/schema", False),
+        ("https://json-schema.org/draft/2020-12/schema", True),
+        (None, True),  # no $schema: 2020-12, as the validator assumes
+    ],
+)
+def test_dynamic_ref_counts_only_where_the_dialect_defines_it(
+    dialect: str | None, refused: bool
+) -> None:
+    with _hit_recorder() as (base, hits):
+        tool = _tool("t", _dynamic_ref_schema(dialect, base))
+        mod = _module({"url": "http://u.test/mcp"}, [tool])
+        assert ([m.__name__ for m in mod.get_tool_methods(mode=None)] == []) is refused
+        if not refused:
+            _method(mod, "t")  # registered, and validation never fetches the ignored key
+    assert hits == []
+
+
+def test_a_subschema_dialect_switch_is_followed() -> None:
+    with _hit_recorder() as (base, hits):
+        schema = {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "type": "object",
+            "definitions": {
+                "inner": {
+                    "$id": "https://inner.test/s",
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "properties": {"a": {"$dynamicRef": f"{base}/a"}},
+                }
+            },
+        }
+        mod = _module({"url": "http://u.test/mcp"}, [_tool("t", schema)])
+        assert mod.get_tool_methods(mode=None) == []
+    assert hits == []

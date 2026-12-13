@@ -28,6 +28,7 @@ raise them.
 from __future__ import annotations
 
 import json
+import math
 import re
 from collections.abc import Callable
 from typing import Any
@@ -108,6 +109,15 @@ def unknown_keys(config: dict[str, Any]) -> list[str]:
     return sorted(out)
 
 
+def _is_finite(number: int | float) -> bool:
+    """False for NaN (which compares false with 0, and expires a timeout at once), for
+    infinity, and for an int too large to be a float (init's float() raised on it)."""
+    try:
+        return math.isfinite(number)
+    except OverflowError:
+        return False
+
+
 def validate_proxy_config(config: dict[str, Any]) -> list[str]:
     """Problems with the config's shape and its typed keys, one string each.
 
@@ -117,9 +127,10 @@ def validate_proxy_config(config: dict[str, Any]) -> list[str]:
     """
     errors: list[str] = []
     for key in _STRING_LIST_KEYS:
-        value = config.get(key)
-        if value is not None and (
-            not isinstance(value, list) or not all(isinstance(v, str) for v in value)
+        # Present but null (`tool_denylist:` with nothing after it) is refused too: init
+        # failed on it, and `tool_allowlist: null` read as "no allowlist", allow all.
+        if key in config and (
+            not isinstance(value := config[key], list) or not all(isinstance(v, str) for v in value)
         ):
             errors.append(f"{key} must be a list of strings")
     env = config.get("env")
@@ -130,9 +141,12 @@ def validate_proxy_config(config: dict[str, Any]) -> list[str]:
         errors.append("env must be a mapping of variable name to string value")
     timeout = config.get("call_timeout")
     if timeout is not None and (
-        isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0
+        isinstance(timeout, bool)
+        or not isinstance(timeout, (int, float))
+        or not _is_finite(timeout)
+        or timeout <= 0
     ):
-        errors.append("call_timeout must be a number of seconds greater than 0")
+        errors.append("call_timeout must be a finite number of seconds greater than 0")
     headers = config.get("headers")
     # Checked before anything iterates it: `headers: 5` raised TypeError out of validate
     # and module init, and `headers: [...]` passed silently (same class as transform).
