@@ -767,6 +767,41 @@ async def test_dead_pipe_on_a_retired_client_is_not_retried() -> None:
     assert fresh.call_tool.call_count == 0
 
 
+async def test_mcp_error_on_a_retired_client_is_reported_as_unknown_outcome() -> None:
+    """A client that surfaces the session close as McpError takes the same route."""
+    from mcp.shared.exceptions import McpError
+    from mcp.types import ErrorData
+
+    gate = asyncio.Event()
+
+    async def _call(name: str, **_k: Any) -> Any:
+        if name == "hang":
+            await asyncio.sleep(3600)
+        await gate.wait()  # released when the old client is torn down
+        raise McpError(ErrorData(code=-32000, message="Connection closed"))
+
+    old = _client([_tool("hang"), _tool("write")], call_tool=AsyncMock(side_effect=_call))
+
+    async def _exit(*_a: Any) -> None:
+        gate.set()
+
+    old.__aexit__ = AsyncMock(side_effect=_exit)
+    mod = await asyncio.to_thread(
+        _module, {**_STDIO, "call_timeout": 0.3}, [_tool("hang"), _tool("write")]
+    )
+    with patch("scoped_mcp.modules.mcp_proxy.Client", return_value=old):
+        await mod.startup()
+    hang = asyncio.create_task(_method(mod, "hang")())
+    await asyncio.sleep(0.1)
+    write = asyncio.create_task(_method(mod, "write")())
+    hung, wrote = await asyncio.wait_for(
+        asyncio.gather(hang, write, return_exceptions=True), _GUARD_SECONDS
+    )
+    assert isinstance(hung, UpstreamTimeout), hung
+    assert isinstance(wrote, UpstreamUnavailable), wrote
+    assert "may have run upstream" in str(wrote)
+
+
 async def test_a_dead_pipe_that_was_not_retired_still_reconnects_and_retries() -> None:
     mod = await asyncio.to_thread(_module, _STDIO, [_tool("log_event")])
     dead = _client([_tool("log_event")], call_tool=AsyncMock(side_effect=anyio.EndOfStream))

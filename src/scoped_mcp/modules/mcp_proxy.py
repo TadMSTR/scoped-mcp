@@ -528,8 +528,9 @@ class McpProxyModule(ToolModule):
         # failure", whatever the client attribute holds now.
         self._client_generation: int = 0
         # True only while the last reconnect attempt failed. "No client" alone is ambiguous:
-        # a client retired after a timeout also leaves none, and its in-flight callers
-        # should reconnect, not be told a reconnect failed.
+        # a client retired after a timeout also leaves none, and the next call should
+        # reconnect, not be told a reconnect failed. A call in flight on the retired client
+        # fails as outcome-unknown instead (_outcome_unknown).
         self._reconnect_failed: bool = False
         # Generations retired by a call_timeout. A call that was in flight on one of them
         # was delivered, so it must not be retried or blamed on the upstream. Only recent
