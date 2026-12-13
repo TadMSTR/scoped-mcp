@@ -236,9 +236,9 @@ def _health_error(exc: BaseException, agent_id: str) -> str:
     ``f"{type}: {message}"``, the message screened like other text from outside
     scoped-mcp that reaches an agent: the response filter; the by-value set (secret-named
     env vars, the manifest's ${VAR} values, Vault values, every credential handed to a
-    module; each only at 12 characters or more and not all digits); URL userinfo; and URL
-    query strings. A secret in none of those, and not matched by a filter pattern, is not
-    caught. The ops log keeps the unscreened form;
+    module; except values under 12 characters, digit-only values and bare URL origins); URL
+    userinfo; and URL query strings. A secret in none of those, and not matched by a filter
+    pattern, is not caught. The ops log keeps the unscreened form;
     the health file and alerts keep only the type.
     """
     name = type(exc).__name__
