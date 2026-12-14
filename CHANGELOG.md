@@ -49,7 +49,8 @@ response and rate-limit filters, from a code review of 1.23.0.
   quoted the upstream schema (`enum`, `const`, `pattern`, `not`) in the agent's error. The
   error now names only the failing keyword and an identifier-only path, and goes through
   `response_filters` like other upstream-derived text. So does a client `TimeoutError` that
-  `call_timeout` did not raise.
+  `call_timeout` did not raise. The `mcp_proxy_schema_validation_failed` log line records
+  the keyword and path too, not the validator's message, which quoted the argument value.
 - **mcp_proxy: schema work was quadratic in embedded `$id` refs.** The remote-ref check at
   discovery and the per-call validation are linear.
 - **Filter decode gaps.** See **Changed**: encoded text the filters skipped is decoded,

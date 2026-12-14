@@ -260,3 +260,29 @@ def test_embedded_id_refs_still_resolve_and_remote_refs_still_refuse() -> None:
             "properties": {"a": {"$ref": "urn:a"}},
         }
     )
+
+
+# ── the validation log line is value-free (SC-73) ────────────────────────────
+
+_SENTINEL = "SENTINEL-arg-value-7f3a"
+
+
+@pytest.mark.parametrize(
+    "prop",
+    [
+        {"type": "string", "pattern": "^[a-z]+$"},
+        {"type": "string", "maxLength": 3},
+        {"enum": ["a", "b"]},
+    ],
+    ids=["pattern", "maxLength", "enum"],
+)
+def test_validation_log_line_carries_no_argument_value(prop: dict) -> None:
+    import structlog.testing
+
+    mod = _module([_tool("t", {"type": "object", "properties": {"mode": prop}})])
+    with structlog.testing.capture_logs() as logs, pytest.raises(_ProxyValidationError):
+        mod._validate_arguments("t", {"mode": _SENTINEL})
+    failed = [e for e in logs if e.get("event") == "mcp_proxy_schema_validation_failed"]
+    assert failed, "the failure was not logged, so the test proves nothing"
+    assert _SENTINEL not in repr(failed)
+    assert failed[0]["argument_keys"] == ["mode"]

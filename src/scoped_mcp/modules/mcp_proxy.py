@@ -982,8 +982,8 @@ class McpProxyModule(ToolModule):
         On schema mismatch raises ``_ProxyValidationError``, whose text names only the
         failing keyword and where it failed: jsonschema's own message quotes the upstream
         schema (``enum`` values, a ``const``, a ``pattern``, a whole ``not`` subschema).
-        Logs a warning to the audit stream with the tool name, the validation error
-        message, and the *names* of the supplied arguments — never the values.
+        Logs a warning to the audit stream with the tool name, the failing keyword and
+        path, and the *names* of the supplied arguments — never the values.
         """
         schema = self._schemas.get(upstream_tool_name)
         if schema is None:
@@ -1026,15 +1026,18 @@ class McpProxyModule(ToolModule):
             ) from e
         if error is None:
             return
+        keyword = error.validator if isinstance(error.validator, str) else "schema"
+        where = _describe_path(error.absolute_path)
+        # The keyword and the path, never error.message: it quotes the rejected value.
         _log.warning(
             "mcp_proxy_schema_validation_failed",
             module=self.name,
             tool=upstream_tool_name,
-            validation_error=error.message,
+            validator=keyword,
+            path=where,
             argument_keys=sorted(kwargs.keys()),
         )
-        keyword = error.validator if isinstance(error.validator, str) else "schema"
-        detail = f"the {keyword!r} check failed at {_describe_path(error.absolute_path)}"
+        detail = f"the {keyword!r} check failed at {where}"
         if keyword == "required" and isinstance(error.validator_value, list):
             instance = error.instance if isinstance(error.instance, dict) else {}
             missing = [
