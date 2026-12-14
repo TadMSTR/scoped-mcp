@@ -76,8 +76,13 @@ def _method(mod: McpProxyModule, name: str) -> Any:
 
 
 async def _via_broker(mod: McpProxyModule, client: AsyncMock, tool: str, args: dict) -> Any:
+    # Wrapped as the registry wraps it: MiddlewareChain.wrap carries the synthesized
+    # signature's annotations, which @audited alone does not on Python 3.14.
+    from scoped_mcp.middleware import MiddlewareChain
+
     app = FastMCP("broker")
-    app.tool(audited(f"up_{tool}")(_method(mod, tool)), name=tool)
+    handler = audited(f"up_{tool}")(_method(mod, tool))
+    app.tool(MiddlewareChain([]).wrap(f"up_{tool}", handler, mod.agent_ctx), name=tool)
     configure_audit(
         response_filter=ResponseFilter([_REDACT, _INJECTION_BLOCK], agent_id="test-agent")
     )
