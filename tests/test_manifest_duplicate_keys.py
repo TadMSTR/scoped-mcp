@@ -1,0 +1,206 @@
+"""Duplicate manifest keys are refused, and ManifestError text carries no field values
+(scoped-mcp-hardening-2026-12 part 2, R5)."""
+
+from __future__ import annotations
+
+import argparse
+import textwrap
+from pathlib import Path
+
+import pytest
+
+from scoped_mcp.exceptions import ManifestError
+from scoped_mcp.manifest import load_manifest
+from scoped_mcp.server import _run_validate
+
+_BASE = """\
+agent_type: research
+modules:
+  filesystem:
+    mode: read
+    config:
+      base_path: /tmp/agents
+"""
+
+
+def _write(tmp_path: Path, content: str) -> str:
+    f = tmp_path / "manifest.yml"
+    f.write_text(textwrap.dedent(content))
+    return str(f)
+
+
+_DUPLICATES = {
+    "top-level hitl": (
+        _BASE
+        + "hitl:\n  approval_required: [filesystem_read_file]\n"
+        + "description: x\n"
+        + "hitl: {}\n",
+        "hitl",
+        (7, 10),
+    ),
+    "module key": (
+        "agent_type: research\n"
+        "modules:\n"
+        "  filesystem:\n"
+        "    mode: read\n"
+        "    config: {base_path: /tmp/a}\n"
+        "  filesystem:\n"
+        "    mode: write\n"
+        "    config: {base_path: /}\n",
+        "filesystem",
+        (3, 6),
+    ),
+    "nested config key": (
+        "agent_type: research\n"
+        "modules:\n"
+        "  filesystem:\n"
+        "    mode: read\n"
+        "    config:\n"
+        "      base_path: /tmp/a\n"
+        "      base_path: /\n",
+        "base_path",
+        (6, 7),
+    ),
+    "flow mapping": (
+        "agent_type: research\nmodules: {filesystem: {mode: read, mode: write, config: {}}}\n",
+        "mode",
+        (2, 2),
+    ),
+    "json": (
+        '{"agent_type": "research", "agent_type": "admin", "modules": {}}',
+        "agent_type",
+        (1, 1),
+    ),
+}
+
+
+@pytest.mark.parametrize("case", sorted(_DUPLICATES))
+def test_duplicate_key_is_refused_at_load(tmp_path: Path, case: str) -> None:
+    text, key, (first, second) = _DUPLICATES[case]
+    path = tmp_path / "manifest.yml"
+    path.write_text(text)
+    with pytest.raises(ManifestError) as exc:
+        load_manifest(str(path))
+    message = str(exc.value)
+    assert repr(key) in message
+    assert f"lines {first} and {second}" in message
+
+
+@pytest.mark.parametrize("case", sorted(_DUPLICATES))
+def test_duplicate_key_is_refused_by_validate(tmp_path: Path, case: str, capsys) -> None:
+    text, key, _ = _DUPLICATES[case]
+    path = tmp_path / "manifest.yml"
+    path.write_text(text)
+    with pytest.raises(SystemExit) as exc:
+        _run_validate(argparse.Namespace(manifest=str(path)))
+    assert exc.value.code == 1
+    err = capsys.readouterr().err
+    assert "INVALID:" in err
+    assert repr(key) in err
+
+
+def test_yaml_merge_key_override_is_not_a_duplicate(tmp_path: Path) -> None:
+    """``<<: *anchor`` then an explicit key is YAML's override, not a repeated key."""
+    path = _write(
+        tmp_path,
+        """\
+        agent_type: research
+        x-defaults: &fs
+          mode: read
+          config: {base_path: /tmp/a}
+        modules:
+          filesystem:
+            <<: *fs
+            mode: write
+        """,
+    )
+    with pytest.raises(ManifestError) as exc:
+        load_manifest(path)
+    # Refused for the unknown top-level field, not for a duplicate.
+    assert "duplicate" not in str(exc.value)
+    assert "failed validation" in str(exc.value)
+
+
+def test_same_key_in_sibling_mappings_is_fine(tmp_path: Path) -> None:
+    path = _write(
+        tmp_path,
+        """\
+        agent_type: research
+        modules:
+          filesystem:
+            mode: read
+            config: {base_path: /tmp/a}
+          filesystem_2:
+            type: filesystem
+            mode: read
+            config: {base_path: /tmp/b}
+        """,
+    )
+    load_manifest(path)
+
+
+def test_expanded_duplicate_key_does_not_print_the_expanded_value(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secret = "hunter2-very-secret-value"
+    monkeypatch.setenv("SECRET_KEY_NAME", secret)
+    path = _write(
+        tmp_path,
+        """\
+        agent_type: research
+        modules: {}
+        ${SECRET_KEY_NAME}: 1
+        ${SECRET_KEY_NAME}: 2
+        """,
+    )
+    with pytest.raises(ManifestError) as exc:
+        load_manifest(path)
+    assert secret not in str(exc.value)
+    assert "lines 3 and 4" in str(exc.value)
+
+
+# ── ManifestError text carries no field values (3cc3cc3469728a69) ────────────
+
+_SECRET = "s3cr3t-T0KEN-value-9f8e7d"
+
+
+def test_validation_error_text_omits_the_expanded_value(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A ${TOKEN} expanded into a field that fails pydantic validation."""
+    monkeypatch.setenv("PROBE_TOKEN", _SECRET)
+    path = _write(
+        tmp_path,
+        """\
+        agent_type: research
+        modules: {}
+        hitl:
+          approval_required: [x]
+          notify:
+            url: "${PROBE_TOKEN}"
+        """,
+    )
+    with pytest.raises(ManifestError) as exc:
+        load_manifest(path)
+    assert "failed validation" in str(exc.value)
+    assert _SECRET not in str(exc.value)
+    assert _SECRET not in repr(exc.value)
+
+
+def test_yaml_error_text_omits_the_expanded_value(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unquoted ${TOKEN} whose value breaks the YAML structure."""
+    monkeypatch.setenv("PROBE_TOKEN", _SECRET + ": [unclosed")
+    path = _write(
+        tmp_path,
+        """\
+        agent_type: research
+        modules: {}
+        description: ${PROBE_TOKEN}
+        """,
+    )
+    with pytest.raises(ManifestError) as exc:
+        load_manifest(path)
+    assert "YAML syntax error" in str(exc.value)
+    assert _SECRET not in str(exc.value)

@@ -657,6 +657,48 @@ class Manifest(BaseModel):
         return self
 
 
+# A key shown in a duplicate-key error: a plain name. Anything else could be an expanded
+# ${VAR} value, and ManifestError text never carries one.
+_SHOWABLE_KEY_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
+
+
+class _DuplicateKeyError(yaml.YAMLError):
+    """A mapping repeats a key. Carries the key and both 1-based line numbers."""
+
+    def __init__(self, key: Any, first_line: int, second_line: int) -> None:
+        super().__init__("duplicate mapping key")
+        self.key = key
+        self.first_line = first_line
+        self.second_line = second_line
+
+
+class _StrictSafeLoader(yaml.SafeLoader):
+    """``yaml.SafeLoader`` that refuses a repeated key in any mapping, at any depth.
+
+    PyYAML keeps the last of two equal keys. A second ``hitl:`` block, or a repeated
+    module key, would then silently replace the one a reviewer read, and pydantic's
+    ``extra="forbid"`` never sees the first. ``<<`` merge keys are not counted: an
+    explicit key overriding a merged one is what a merge is for.
+    """
+
+    def construct_mapping(self, node: yaml.Node, deep: bool = False) -> dict[Any, Any]:
+        if isinstance(node, yaml.MappingNode):
+            seen: dict[Any, int] = {}
+            for key_node, _ in node.value:
+                if key_node.tag == "tag:yaml.org,2002:merge":
+                    continue
+                key = self.construct_object(key_node, deep=True)
+                try:
+                    first = seen.get(key)
+                except TypeError:
+                    continue  # unhashable: the base constructor refuses it
+                line = key_node.start_mark.line + 1
+                if first is not None:
+                    raise _DuplicateKeyError(key, first, line)
+                seen[key] = line
+        return super().construct_mapping(node, deep=deep)
+
+
 def load_manifest(path: str) -> Manifest:
     """Load and validate a manifest file (YAML or JSON).
 
@@ -667,9 +709,21 @@ def load_manifest(path: str) -> Manifest:
         raise ManifestError(f"Manifest file not found: {path}")
 
     try:
-        text = manifest_path.read_text()
-        text = _expand_env_vars(text)
-        raw = yaml.safe_load(text)
+        source = manifest_path.read_text()
+        text = _expand_env_vars(source)
+        # A SafeLoader subclass: safe_load's constructors, plus the duplicate-key check.
+        raw = yaml.load(text, Loader=_StrictSafeLoader)
+    except _DuplicateKeyError as e:
+        key = e.key
+        shown = (
+            repr(key)
+            if isinstance(key, str) and _SHOWABLE_KEY_RE.fullmatch(key) and key in source
+            else "<key not shown>"
+        )
+        raise ManifestError(
+            f"Manifest '{path}' repeats key {shown} at lines {e.first_line} and "
+            f"{e.second_line}; a later key would silently replace the earlier one"
+        ) from None
     except yaml.YAMLError as e:
         # Do not include str(e) — PyYAML error messages may contain the expanded
         # manifest text, which can include secret values from env var substitution.
