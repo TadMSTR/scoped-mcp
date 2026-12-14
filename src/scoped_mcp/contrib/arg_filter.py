@@ -26,9 +26,10 @@ Behavior:
 
 Hardening (security review pre-checks):
 - Patterns are re.compile()'d once at construction so a malformed pattern
-  fails the manifest at startup, not at first call. ReDoS exposure is bounded
-  primarily by the input-size cap below — Python's stdlib ``re`` has no native
-  per-match timeout. Operator-supplied patterns are trusted; review them.
+  fails the manifest at startup, not at first call. Patterns run on the whole
+  value and on its decodings (decodings capped in total, fail closed, below); no
+  cap bounds the raw value, and Python's stdlib ``re`` has no per-match timeout,
+  so patterns must be linear. Operator-supplied patterns are trusted; review them.
 - ``decode`` steps find encoded text anywhere in a value (``_decode``): base64 after a
   prefix or inside prose, line-wrapped or unpadded, and each step is applied to every
   earlier decoding, so their order does not matter. A value whose decodings exceed

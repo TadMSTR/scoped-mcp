@@ -288,6 +288,22 @@ def test_sensitive_names_match_in_any_case_style(name: str) -> None:
     assert _key_looks_sensitive(name)
 
 
+@pytest.mark.parametrize("name", ["PGPASSWORD", "pgpassword", "MYSQLPASSWD", "requirepass"])
+def test_glued_password_names_match(name: str) -> None:
+    assert _key_looks_sensitive(name)
+    assert _sanitize_value({name: "plainvalue123"}) == {name: "<redacted>"}
+
+
+@pytest.mark.parametrize("name", ["pwd", "PWD", "bypass", "BYPASS"])
+def test_bare_pwd_and_pass_endings_do_not_match(name: str) -> None:
+    assert not _key_looks_sensitive(name)
+
+
+def test_glued_password_env_value_is_redacted_by_value() -> None:
+    configure_value_redaction(environ={"PGPASSWORD": "shapeless-value-77"})
+    assert _redact_string("got shapeless-value-77 back") == "got <redacted-value:PGPASSWORD> back"
+
+
 @pytest.mark.parametrize("name", _PLAIN_NAMES)
 def test_plain_names_do_not_match(name: str) -> None:
     assert not _key_looks_sensitive(name)

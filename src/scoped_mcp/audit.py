@@ -170,6 +170,9 @@ _SENSITIVE_SUFFIXES = (
     "_PASSWD",
     "_APIKEY",
 )
+# Suffixes that also match glued on, with no separator: PGPASSWORD, MYSQLPASSWD. Bare
+# PWD/PASS are left out: PWD is usually a working directory, and *PASS ends "bypass".
+_GLUED_SENSITIVE_SUFFIXES = ("PASSWORD", "PASSWD")
 _SENSITIVE_KEYS = frozenset(
     {
         "authorization",
@@ -179,6 +182,7 @@ _SENSITIVE_KEYS = frozenset(
         "password",
         "passwd",
         "passphrase",
+        "requirepass",
         "token",
         "secret",
         "api_key",
@@ -478,7 +482,8 @@ def _key_looks_sensitive(key: str) -> bool:
         return True
     # Without the camelCase split too: "DB_PaSSWORD" splits to "DB_PA_SSWORD", which the
     # suffix test would miss, and the pre-1.24.0 plain upper-casing caught it.
-    return _KEY_SEPARATOR_RE.sub("_", key).upper().endswith(_SENSITIVE_SUFFIXES)
+    plain = _KEY_SEPARATOR_RE.sub("_", key).upper()
+    return plain.endswith(_SENSITIVE_SUFFIXES) or plain.endswith(_GLUED_SENSITIVE_SUFFIXES)
 
 
 def _sanitize_value(value: Any, key: str = "") -> Any:

@@ -537,7 +537,7 @@ def test_non_dict_branch_widens_instead_of_letting_a_sibling_narrow(
     declared.
 
     Such a schema fails ``check_schema``, so since 1.24.0 discovery refuses the tool
-    (part 2, R6) and the mapping is checked on ``_signature_from_schema`` directly.
+    and the mapping is checked on ``_signature_from_schema`` directly.
     """
     module, _ = non_dict_branch_module
     assert module._proxy_methods == []

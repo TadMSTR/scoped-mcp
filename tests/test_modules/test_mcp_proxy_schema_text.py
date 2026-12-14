@@ -266,7 +266,7 @@ def test_embedded_id_refs_still_resolve_and_remote_refs_still_refuse() -> None:
     )
 
 
-# ── the validation log line is value-free (SC-73) ────────────────────────────
+# ── the validation log line is value-free ─────────────────────────────────
 
 _SENTINEL = "SENTINEL-arg-value-7f3a"
 

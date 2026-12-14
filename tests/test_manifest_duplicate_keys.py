@@ -281,3 +281,43 @@ def test_key_equal_to_a_substituted_value_is_not_shown(
         load_manifest(path)
     assert "<key not shown>" in str(exc.value)
     assert "'TOKEN'" not in str(exc.value)
+
+
+@pytest.mark.parametrize("key", ["k" * 65, "two words", "a:b"])
+def test_key_that_is_not_a_plain_name_is_not_shown(tmp_path: Path, key: str) -> None:
+    # In the source, and no ${VAR} in play: only the plain-name check holds it back.
+    quoted = f"'{key}'"
+    path = _write(tmp_path, f"agent_type: research\nmodules: {{}}\n{quoted}: 1\n{quoted}: 2\n")
+    with pytest.raises(ManifestError) as exc:
+        load_manifest(path)
+    assert "<key not shown>" in str(exc.value)
+    assert key not in str(exc.value)
+
+
+def test_plain_name_of_64_characters_is_shown(tmp_path: Path) -> None:
+    key = "k" * 64
+    path = _write(tmp_path, f"agent_type: research\nmodules: {{}}\n{key}: 1\n{key}: 2\n")
+    with pytest.raises(ManifestError, match=f"repeats key '{key}'"):
+        load_manifest(path)
+
+
+_LIMITS_BASE = "agent_type: research\nmodules:\n  ntfy: {}\nrate_limits: "
+
+
+def test_global_alone_loads(tmp_path: Path) -> None:
+    m = load_manifest(_write(tmp_path, _LIMITS_BASE + "{global: 10/minute}\n"))
+    assert m.rate_limits is not None
+    assert m.rate_limits.global_limit == "10/minute"
+
+
+@pytest.mark.parametrize(
+    "limits",
+    [
+        "{global: 10/minute, global_limit: 99/minute}",
+        "{global_limit: 99/minute, global: 10/minute}",
+    ],
+)
+def test_global_and_global_limit_together_are_refused(tmp_path: Path, limits: str) -> None:
+    # Two names for one field: one would silently replace the other.
+    with pytest.raises(ManifestError, match="failed validation"):
+        load_manifest(_write(tmp_path, _LIMITS_BASE + limits + "\n"))

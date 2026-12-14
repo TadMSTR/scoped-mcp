@@ -18,6 +18,7 @@ review of 1.23.0.
   Merge-key overrides (`<<: *anchor`) are not affected; a mapping written inline as a
   merge value is checked like any other. The error names the key only when it is a plain
   name that is not contained in, and does not contain, a substituted `${VAR}` value.
+  `rate_limits` with both `global` and `global_limit` (the same field) is refused too.
 - **`per_tool` rate limits use the most specific pattern.** An exact tool name beats any
   glob, and among globs the one with the most literal characters wins; manifest order only
   breaks a tie. Before, the first matching pattern applied, so a broad glob listed first
@@ -45,7 +46,8 @@ review of 1.23.0.
   pattern and value passes.
 - **Key-based redaction missed camelCase and header-style names.** Names are normalised
   first (camelCase split, `-` and `.` read as `_`), and `PASSPHRASE`, `PASSWD` and `APIKEY`
-  suffixes are added. This applies to audited arguments, the broker environment values
+  suffixes are added, as are glued `PASSWORD`/`PASSWD` endings (`PGPASSWORD`) and
+  `requirepass`. This applies to audited arguments, the broker environment values
   collected for redaction, and the values the HITL approver hides. Names ending in `Key`
   (`sortKey`, say) are now redacted as `*_KEY` names already were. A `true`/`false` value
   is never hidden, so the HITL approver still shows a toggle such as `skipAuth: true`.

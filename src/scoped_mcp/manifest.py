@@ -165,6 +165,9 @@ class RateLimitsConfig(BaseModel):
     def _extract_global(cls, data: Any) -> Any:
         # "global" is a Python keyword; map it to global_limit
         if isinstance(data, dict) and "global" in data:
+            if "global_limit" in data:
+                # Two names for one field: one would silently replace the other.
+                raise ValueError("rate_limits sets both 'global' and 'global_limit'; use 'global'")
             data = dict(data)
             data["global_limit"] = data.pop("global")
         return data
