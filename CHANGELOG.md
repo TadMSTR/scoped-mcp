@@ -7,14 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-To be released as 1.24.0. Hardening of redaction, manifest loading and the argument,
-response and rate-limit filters, from a code review of 1.23.0.
+To be released as 1.24.0. Hardening of redaction, manifest loading, the argument,
+response and rate-limit filters and `mcp_proxy` schema validation errors, from a code
+review of 1.23.0.
 
 ### Changed
 - **A manifest that repeats a key is refused.** A mapping with the same key twice, at any
   depth (two `hitl:` blocks, a module listed twice), is refused at load and by
   `scoped-mcp validate`, naming the key and both lines. YAML kept the last one silently.
-  Merge-key overrides (`<<: *anchor`) are not affected.
+  Merge-key overrides (`<<: *anchor`) are not affected; a mapping written inline as a
+  merge value is checked like any other. The error names the key only when it is a plain
+  name that shares no text with a substituted `${VAR}` value.
 - **`per_tool` rate limits use the most specific pattern.** An exact tool name beats any
   glob, and among globs the one with the most literal characters wins; manifest order only
   breaks a tie. Before, the first matching pattern applied, so a broad glob listed first
@@ -22,8 +25,10 @@ response and rate-limit filters, from a code review of 1.23.0.
   (`rate_limit_pattern_shadowed`).
 - **Filter `decode` steps decode more, and fail closed.** One decoder now serves
   `argument_filters` and `response_filters`. A base64 step also decodes base64 after a
-  prefix, inside prose or JSON text, unpadded or line-wrapped; every step applies to every
-  earlier decoding, so the order of `decode` entries no longer matters. A value whose
+  prefix, inside prose or JSON text, unpadded or line-wrapped; one round runs per listed
+  step and applies every step to every earlier decoding, so the order of `decode` entries
+  no longer matters (a repeated step still adds a round). `urlsafe_base64` accepts `+` and
+  `/` as before. A value whose
   decodings exceed 4 MiB counts as a match (logged as `unscannable`) where an oversized
   decode used to be skipped. The 64 KiB decode cap is gone.
 - **mcp_proxy: an invalid `inputSchema` is refused at discovery.** A tool whose schema
@@ -42,7 +47,8 @@ response and rate-limit filters, from a code review of 1.23.0.
   first (camelCase split, `-` and `.` read as `_`), and `PASSPHRASE`, `PASSWD` and `APIKEY`
   suffixes are added. This applies to audited arguments, the broker environment values
   collected for redaction, and the values the HITL approver hides. Names ending in `Key`
-  (`sortKey`, say) are now redacted as `*_KEY` names already were.
+  (`sortKey`, say) are now redacted as `*_KEY` names already were. A `true`/`false` value
+  is never hidden, so the HITL approver still shows a toggle such as `skipAuth: true`.
 - **The startup error printed to stderr was not redacted.** It now gets the same redaction
   as the ops log line.
 - **mcp_proxy: schema text reached the agent unfiltered.** A failed argument validation

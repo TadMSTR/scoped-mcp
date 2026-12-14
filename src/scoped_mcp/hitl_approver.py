@@ -130,9 +130,11 @@ def _display_value(value: Any, key: str = "") -> Any:
     ``<redacted-hex>`` (a commit SHA, say) or cut at 500 characters is text the
     operator approves without seeing. Only a value under a secret-looking key is
     kept off the screen, and even then it is replaced by its length and a digest
-    prefix, so two different hidden values never look identical.
+    prefix, so two different hidden values never look identical. A bool is shown: it is
+    never a secret, and a toggle such as ``skipAuth: true`` is what the operator most
+    needs to read.
     """
-    if key and _key_looks_sensitive(key):
+    if key and _key_looks_sensitive(key) and not isinstance(value, bool):
         return _fingerprint(value)
     if isinstance(value, dict):
         return {k: _display_value(v, k) for k, v in value.items()}

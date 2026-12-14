@@ -267,7 +267,7 @@ def test_run_serve_refuses_non_loopback_bind(
     assert "non-loopback" in capsys.readouterr().err
 
 
-# ── _run_serve hands the built middleware stack to build_server (318452ad63ce99a7) ──
+# ── _run_serve hands the built middleware stack to build_server ──
 # A mutation run showed `middleware=middleware` -> `middleware=[]` survived the suite:
 # nothing checked that the stack _build_middleware returns (HITL included) reaches the
 # server. Dropping it would let gated tools run unapproved with every test green.
@@ -326,7 +326,7 @@ def test_run_serve_passes_built_middleware_to_build_server(
     build.return_value.run.assert_called_once_with(transport="stdio")
 
 
-# ── the startup failure print is redacted (f75cd8fb20a5e0b4) ─────────────────
+# ── the startup failure print is redacted ─────────────────
 
 
 def test_startup_failure_stderr_is_redacted(
@@ -342,8 +342,9 @@ def test_startup_failure_stderr_is_redacted(
     monkeypatch.setenv("AGENT_ID", "dev")
     monkeypatch.setenv("AGENT_TYPE", "research")
     args = argparse.Namespace(manifest=manifest, transport="stdio")
+    password = "s3cr3t" + "-pw"
     failure = CredentialError(
-        f"Vault authentication failed at 'https://vaultuser:s3cr3t-pw@vault:8200': "
+        f"Vault authentication failed at 'https://vaultuser:{password}@vault:8200': "
         f"permission denied for token {token}"
     )
     with (
@@ -357,6 +358,6 @@ def test_startup_failure_stderr_is_redacted(
     assert exc.value.code == 1
     err = capsys.readouterr().err
     assert "Vault authentication failed" in err, "the failure was not printed at all"
-    assert "s3cr3t-pw" not in err
+    assert password not in err
     assert "vaultuser" not in err
     assert token not in err

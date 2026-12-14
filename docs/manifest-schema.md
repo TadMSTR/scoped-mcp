@@ -320,8 +320,13 @@ argument_filters:
 `base64` or `urlsafe_base64` step decodes the whole value (whitespace removed, padding
 repaired) and every run of the base64 alphabet inside it of 8 or more characters, so base64
 after a prefix (`v=...`, `config: ...`), inside prose or JSON text, unpadded or line-wrapped is
-decoded too. Every step is applied to every earlier decoding, so `[base64, url]` and
-`[url, base64]` are equivalent. The decodings of one value are capped at 4 MiB in total. A
+decoded too. A run is decoded from its first character, so base64 glued to a letter or
+digit with no separator (`xQUtJQ...` on one line) decodes misaligned and is not caught;
+the same run wrapped across lines is, because a joined value is tried at every alignment.
+One round runs per listed step, and each round applies every distinct step to every
+decoding from the round before, so `[base64, url]` and `[url, base64]` are equivalent and
+listing a step twice (`[base64, base64]`) adds a round for base64 nested in base64.
+`urlsafe_base64` also accepts the standard alphabet's `+` and `/`. The decodings of one value are capped at 4 MiB in total. A
 value past the cap cannot be fully scanned and counts as a match: a `block` rule blocks it, a
 `redact` response rule replaces it, a `warn` rule warns. Before v1.24.0 only the whole value
 was decoded, strictly, in list order, and a decode over 64 KiB was skipped silently.

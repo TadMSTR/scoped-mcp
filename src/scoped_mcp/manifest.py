@@ -157,7 +157,7 @@ class RateLimitsConfig(BaseModel):
 
     # Catch-all global limit across all tools for this agent
     global_limit: str | None = None
-    # Per-tool limits (supports glob patterns like "mcp_proxy.*")
+    # Per-tool limits (supports glob patterns like "mcp_proxy_*")
     per_tool: dict[str, str] = {}
 
     @model_validator(mode="before")
@@ -678,24 +678,40 @@ class _StrictSafeLoader(yaml.SafeLoader):
     PyYAML keeps the last of two equal keys. A second ``hitl:`` block, or a repeated
     module key, would then silently replace the one a reviewer read, and pydantic's
     ``extra="forbid"`` never sees the first. ``<<`` merge keys are not counted: an
-    explicit key overriding a merged one is what a merge is for.
+    explicit key overriding a merged one is what a merge is for. A mapping given inline
+    as a merge value (``<<: {...}``, or a list of them) is checked too: PyYAML flattens
+    it into the parent without constructing it on its own.
     """
+
+    def _refuse_duplicates(self, node: yaml.MappingNode, visited: set[int] | None = None) -> None:
+        # An alias can make a merge value refer back to a mapping being checked.
+        visited = set() if visited is None else visited
+        if id(node) in visited:
+            return
+        visited.add(id(node))
+        seen: dict[Any, int] = {}
+        for key_node, value_node in node.value:
+            if key_node.tag == "tag:yaml.org,2002:merge":
+                merged = (
+                    value_node.value if isinstance(value_node, yaml.SequenceNode) else [value_node]
+                )
+                for sub in merged:
+                    if isinstance(sub, yaml.MappingNode):
+                        self._refuse_duplicates(sub, visited)
+                continue
+            key = self.construct_object(key_node, deep=True)
+            try:
+                first = seen.get(key)
+            except TypeError:
+                continue  # unhashable: the base constructor refuses it
+            line = key_node.start_mark.line + 1
+            if first is not None:
+                raise _DuplicateKeyError(key, first, line)
+            seen[key] = line
 
     def construct_mapping(self, node: yaml.Node, deep: bool = False) -> dict[Any, Any]:
         if isinstance(node, yaml.MappingNode):
-            seen: dict[Any, int] = {}
-            for key_node, _ in node.value:
-                if key_node.tag == "tag:yaml.org,2002:merge":
-                    continue
-                key = self.construct_object(key_node, deep=True)
-                try:
-                    first = seen.get(key)
-                except TypeError:
-                    continue  # unhashable: the base constructor refuses it
-                line = key_node.start_mark.line + 1
-                if first is not None:
-                    raise _DuplicateKeyError(key, first, line)
-                seen[key] = line
+            self._refuse_duplicates(node)
         return super().construct_mapping(node, deep=deep)
 
 
@@ -715,9 +731,16 @@ def load_manifest(path: str) -> Manifest:
         raw = yaml.load(text, Loader=_StrictSafeLoader)
     except _DuplicateKeyError as e:
         key = e.key
+        # The key must also share no text with a substituted value: a key that is (or is
+        # part of) an expanded ${VAR} can be in the source by coincidence, inside the
+        # placeholder's own name.
+        substituted = [v for n in _ENV_VAR_RE.findall(source) if (v := os.environ.get(n))]
         shown = (
             repr(key)
-            if isinstance(key, str) and _SHOWABLE_KEY_RE.fullmatch(key) and key in source
+            if isinstance(key, str)
+            and _SHOWABLE_KEY_RE.fullmatch(key)
+            and key in source
+            and not any(key in v or v in key for v in substituted)
             else "<key not shown>"
         )
         raise ManifestError(

@@ -1,5 +1,5 @@
 """Redaction hardening: linear pattern passes, valid JSON after the record pass, and key
-names in any case style (scoped-mcp-hardening-2026-12 part 2, R1-R3)."""
+names in any case style."""
 
 from __future__ import annotations
 
@@ -28,9 +28,13 @@ from scoped_mcp.audit import (
 )
 from scoped_mcp.identity import AgentContext
 
-_JWT = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhZ2VudCJ9.c2lnbmF0dXJlLXNpZ25hdHVyZQ"
+# Built at runtime, like the other sentinels: a complete literal here would be picked up by
+# secret scanners over any session that reads this file.
+_JWT = ".".join(["eyJhbGciOiJIUzI1NiJ9", "eyJzdWIiOiJhZ2VudCJ9", "c2lnbmF0dXJlLXNpZ25hdHVyZQ"])
+_PW = "p4ss" + "-w0rd"
+_USERINFO_URL = "https://u:" + _PW + "@h/x"
 
-# ── R1: every pattern pass is linear ─────────────────────────────────────────
+# ── every pattern pass is linear ─────────────────────────────────────────
 
 # Run shapes that make a backtracking pattern rescan the rest of the run from every start.
 # Each is repeated to 200 KB. "-eyJ" is the reported one; the rest probe the same
@@ -116,7 +120,7 @@ def test_truncated_argument_holds_no_unredacted_tail() -> None:
     assert "c2lnbmF0" not in out
 
 
-# ── R2: a rendered audit line stays valid JSON ───────────────────────────────
+# ── a rendered audit line stays valid JSON ───────────────────────────────
 
 
 class _Module:
@@ -176,11 +180,11 @@ def test_every_audit_line_parses_after_redaction(
 def test_userinfo_after_an_escaped_separator_is_still_redacted(
     agent_ctx: AgentContext, tmp_path: pathlib.Path, sep: str
 ) -> None:
-    body = f"first line{sep}https://u:p4ss-w0rd@h/x{sep}last"
+    body = f"first line{sep}{_USERINFO_URL}{sep}last"
     lines = _log_tool_call(agent_ctx, tmp_path / "audit.jsonl", body=body)
     text = "\n".join(lines)
     assert "tool_call" in text
-    assert "p4ss-w0rd" not in text
+    assert _PW not in text
     for line in lines:
         json.loads(line)
 
@@ -195,7 +199,7 @@ def test_structlog_event_text_is_still_pattern_redacted(tmp_path: pathlib.Path) 
     before = {id(h) for h in ops_logger.handlers}
     try:
         configure_logging(ops_log=str(ops_log))
-        get_ops_logger().info(f"leaked {_JWT} and https://u:p4ss-w0rd@h/x")
+        get_ops_logger().info(f"leaked {_JWT} and {_USERINFO_URL}")
     finally:
         structlog.configure(**saved_structlog)
         root.handlers[:] = saved_root_handlers
@@ -206,7 +210,7 @@ def test_structlog_event_text_is_still_pattern_redacted(tmp_path: pathlib.Path) 
     text = ops_log.read_text()
     assert "leaked" in text
     assert "eyJhbGci" not in text
-    assert "p4ss-w0rd" not in text
+    assert _PW not in text
     for line in text.splitlines():
         json.loads(line)
 
@@ -231,7 +235,7 @@ def test_a_str_subclass_from_elsewhere_is_not_exempt() -> None:
     assert "<redacted-jwt>" in record.getMessage()
 
 
-# ── R3: key names in any case style ──────────────────────────────────────────
+# ── key names in any case style ──────────────────────────────────────────
 
 _SENSITIVE_NAMES = [
     "X-Api-Key",
@@ -256,6 +260,10 @@ _SENSITIVE_NAMES = [
     "DB_PASSWORD",
     "token",
     "Authorization",
+    # mixed case that the camelCase split alone would break up
+    "SERVICE_TOken",
+    "DB_PaSSWORD",
+    "MY_SECret",
 ]
 
 _PLAIN_NAMES = [
@@ -298,3 +306,48 @@ def test_camel_case_argument_is_redacted() -> None:
 def test_env_value_under_a_widened_name_is_redacted_by_value(name: str) -> None:
     configure_value_redaction(environ={name: "shapeless-value-77"})
     assert _redact_string("got shapeless-value-77 back") == f"got <redacted-value:{name}> back"
+
+
+# ── a bool is never hidden ───────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("name", ["skipAuth", "noAuth", "requireAuth", "byPass", "useApiKey"])
+def test_bool_under_a_secret_looking_name_is_kept(name: str) -> None:
+    assert _key_looks_sensitive(name), "the name does not look sensitive: the test proves nothing"
+    assert _sanitize_value({name: True}) == {name: True}
+    assert _sanitize_value({name: "on"}) == {name: "<redacted>"}
+
+
+def test_hitl_approver_shows_a_bool_toggle() -> None:
+    from scoped_mcp.hitl_approver import _display_value
+
+    shown = _display_value({"skipAuth": True, "apiKey": "plainvalue123"})
+    assert shown["skipAuth"] is True
+    assert "plainvalue123" not in json.dumps(shown)
+
+
+# ── a credential-shaped top-level key is redacted through configure_logging ──
+
+
+def test_top_level_key_name_is_redacted_in_the_rendered_line(tmp_path: pathlib.Path) -> None:
+    ops_log = tmp_path / "ops.jsonl"
+    saved_structlog = structlog.get_config()
+    root = logging.getLogger()
+    saved_root_handlers = list(root.handlers)
+    ops_logger = logging.getLogger("ops")
+    before = {id(h) for h in ops_logger.handlers}
+    try:
+        configure_logging(ops_log=str(ops_log))
+        get_ops_logger().info("probe", **{_JWT: "v"})
+    finally:
+        structlog.configure(**saved_structlog)
+        root.handlers[:] = saved_root_handlers
+        for h in list(ops_logger.handlers):
+            if id(h) not in before:
+                ops_logger.removeHandler(h)
+                h.close()
+    text = ops_log.read_text()
+    assert "probe" in text, "nothing was logged, so the test proves nothing"
+    assert "eyJhbGci" not in text
+    for line in text.splitlines():
+        json.loads(line)

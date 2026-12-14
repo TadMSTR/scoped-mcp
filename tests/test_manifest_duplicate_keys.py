@@ -1,5 +1,4 @@
-"""Duplicate manifest keys are refused, and ManifestError text carries no field values
-(scoped-mcp-hardening-2026-12 part 2, R5)."""
+"""Duplicate manifest keys are refused, and ManifestError text carries no field values."""
 
 from __future__ import annotations
 
@@ -159,7 +158,7 @@ def test_expanded_duplicate_key_does_not_print_the_expanded_value(
     assert "lines 3 and 4" in str(exc.value)
 
 
-# ── ManifestError text carries no field values (3cc3cc3469728a69) ────────────
+# ── ManifestError text carries no field values ────────────
 
 _SECRET = "s3cr3t-T0KEN-value-9f8e7d"
 
@@ -204,3 +203,41 @@ def test_yaml_error_text_omits_the_expanded_value(
         load_manifest(path)
     assert "YAML syntax error" in str(exc.value)
     assert _SECRET not in str(exc.value)
+
+
+# ── inline merge values are checked; a key overlapping a ${VAR} value is not shown ──
+
+
+@pytest.mark.parametrize(
+    "doc",
+    [
+        "agent_type: research\nmodules: {}\nx: {<<: {hitl: {a: 1}, hitl: {}}}\n",
+        "agent_type: research\nmodules: {}\nx: {<<: [{k: 1}, {k: 1, k: 3}]}\n",
+        "agent_type: research\nmodules: {}\nx: {<<: {<<: {k: 1, k: 2}}}\n",
+    ],
+    ids=["inline-merge", "merge-sequence", "nested-merge"],
+)
+def test_duplicate_inside_an_inline_merge_value_is_refused(tmp_path: Path, doc: str) -> None:
+    with pytest.raises(ManifestError, match="repeats key"):
+        load_manifest(_write(tmp_path, doc))
+
+
+def test_anchored_merge_used_twice_is_not_a_duplicate(tmp_path: Path) -> None:
+    doc = "agent_type: research\nmodules: {}\na: &a {k: 1}\nx: {<<: [*a, *a], j: 2}\n"
+    with pytest.raises(ManifestError) as exc:
+        load_manifest(_write(tmp_path, doc))
+    assert "repeats key" not in str(exc.value)
+
+
+def test_key_equal_to_a_substituted_value_is_not_shown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The value is a substring of the placeholder's own name, so "key in source" holds.
+    monkeypatch.setenv("PROBE_TOKEN", "TOKEN")
+    path = _write(
+        tmp_path, "agent_type: research\nmodules: {}\n${PROBE_TOKEN}: 1\n${PROBE_TOKEN}: 2\n"
+    )
+    with pytest.raises(ManifestError) as exc:
+        load_manifest(path)
+    assert "<key not shown>" in str(exc.value)
+    assert "'TOKEN'" not in str(exc.value)

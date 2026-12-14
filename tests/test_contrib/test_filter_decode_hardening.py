@@ -1,5 +1,4 @@
-"""Filter decode gaps, field names and rate-limit precedence
-(scoped-mcp-hardening-2026-12 part 2, R7-R9)."""
+"""Filter decode gaps, field names and rate-limit precedence."""
 
 from __future__ import annotations
 
@@ -48,7 +47,7 @@ def _leaks(value: Any) -> bool:
     return TOKEN in text or _b64(f"token: {TOKEN}")[:40] in text
 
 
-# ── R7: the response filter decodes embedded, joined and wrapped base64 ──────
+# ── the response filter decodes embedded, joined and wrapped base64 ──────
 
 # 49 bytes, so its base64 is padded and the "unpadded" case really strips padding.
 _TOKEN_LINE = f"token: {TOKEN}.\n"
@@ -87,7 +86,7 @@ def test_text_blocks_and_nested_leaves_are_each_scanned() -> None:
 def test_ordinary_text_is_unchanged() -> None:
     text = (
         "commit 9d39742ebc0c03338d1a7def91fd6b27dbd54dcd\n"
-        "path /home/ted/repos/personal/scoped-mcp/src/scoped_mcp/audit.py\n"
+        "path /srv/app/src/scoped_mcp/audit.py\n"
         "An ordinary paragraph of prose with longishwords and identifiers_like_this.\n"
     )
     assert _filtered(text) == text
@@ -146,7 +145,7 @@ def test_decode_candidates_is_linear(unit: str, steps: list[str]) -> None:
     assert time.perf_counter() - start < 2.0
 
 
-# ── R8a: the argument filter decodes tolerantly, in any order ────────────────
+# ── the argument filter decodes tolerantly, in any order ────────────────
 
 
 def _arg_mw(decode: list[str], fields: list[str] | None = None) -> ArgumentFilterMiddleware:
@@ -215,7 +214,7 @@ def test_argument_too_large_to_scan_is_blocked() -> None:
     assert _blocked(_arg_mw(["base64"]), {"text": big})
 
 
-# ── R8b: field rules match upstream names that mcp_proxy rewrote ─────────────
+# ── field rules match upstream names that mcp_proxy rewrote ─────────────
 
 
 def _proxy_method(properties: dict) -> Any:
@@ -317,7 +316,7 @@ def test_field_that_matches_no_parameter_is_warned_at_startup() -> None:
     assert [(c.kwargs["filter_name"], c.kwargs["field"]) for c in calls] == [("r", "dst")]
 
 
-# ── R9: per_tool precedence is "most specific wins" ──────────────────────────
+# ── per_tool precedence is "most specific wins" ──────────────────────────
 
 
 def _rl(per_tool: dict[str, str]) -> RateLimitMiddleware:
@@ -392,3 +391,46 @@ def test_shadowed_pattern_is_warned_at_startup() -> None:
     _warn_unmatched_patterns(manifest, ["mcp_proxy_delete_file"], ops)
     events = [c.args[0] for c in ops.warning.call_args_list]
     assert "rate_limit_pattern_shadowed" in events
+
+
+# ── decode rounds, alignment and alphabets ───────────────────────────────────
+
+
+@pytest.mark.parametrize("order", [["base64", "url"], ["url", "base64"]])
+def test_a_two_step_chain_needs_a_second_round(order: list[str]) -> None:
+    # Every character percent-encoded: no base64 run survives until the url step has run.
+    value = "".join(f"%{ord(c):02X}" for c in _b64("my password is hunter2"))
+    assert not _blocked(_arg_mw(["base64"]), {"text": value}), "base64 alone already blocks"
+    assert not _blocked(_arg_mw(["url"]), {"text": value}), "url alone already blocks"
+    assert _blocked(_arg_mw(order), {"text": value})
+
+
+def test_a_repeated_step_decodes_base64_nested_in_base64() -> None:
+    value = _b64(_b64("my password is hunter2"))
+    assert not _blocked(_arg_mw(["base64"]), {"text": value}), "one round already blocks"
+    assert _blocked(_arg_mw(["base64", "base64"]), {"text": value})
+
+
+@pytest.mark.parametrize("glue", ["a", "ab", "abc"])
+def test_a_run_glued_to_a_prose_line_is_decoded_at_every_alignment(glue: str) -> None:
+    from scoped_mcp.contrib._decode import decode_candidates
+
+    secret = "my password is hunter2, my password is hunter2"
+    value = "note " + glue + "\n" + _wrapped(secret, 16)
+    joined_only = "".join(decode_candidates(value, ["base64"])[1:])
+    assert secret in joined_only
+
+
+def test_urlsafe_step_accepts_the_standard_alphabet() -> None:
+    from scoped_mcp.contrib._decode import decode_candidates
+
+    secret = "password??>>password"
+    encoded = _b64(secret)
+    assert "/" in encoded or "+" in encoded
+    # Behind a prefix, so the run path decodes it, not the whole-value path.
+    for text in (encoded, encoded.replace("+", "-").replace("/", "_")):
+        for value in (text, "data: " + text):
+            assert any(secret in c for c in decode_candidates(value, ["urlsafe_base64"]))
+    # Shorter than a run: only the whole-value path can decode it.
+    assert _b64("??>") == "Pz8+"
+    assert "??>" in decode_candidates("Pz8+", ["urlsafe_base64"])

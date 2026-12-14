@@ -309,7 +309,7 @@ rate_limits:
   global: 60/minute           # all tools combined
   per_tool:
     filesystem_write_file: 10/minute
-    "mcp_proxy.*": 30/minute  # glob — all matched tools share one counter
+    "mcp_proxy_*": 30/minute  # glob — all matched tools share one counter
 
 # Optional: argument-value filtering
 argument_filters:
@@ -605,7 +605,8 @@ as `mcp_proxy_tool_refused` and counted in `tool_inventory` (`refused_count`, wi
 in `refused_tools` from `scoped_mcp_status`). Local refs (`#/$defs/...`) work as before.
 Since v1.24.0 a tool whose `inputSchema` is not a valid JSON Schema is refused the same way,
 instead of failing every call, and a failed validation tells the agent only which check
-failed and where (`the 'enum' check failed at 'mode'`), never the schema's own text.
+failed and where (`the 'enum' check failed at 'mode'`). The only schema text it carries is,
+for a `required` failure, the missing property names, and only when they are identifiers.
 
 **Run and task attribution upstream** (v1.20.0) — `forward_identity: true` on an HTTP
 `mcp_proxy` block sends the upstream this call's `X-Forge-Run-Id`, `X-Forge-Task-Id` (each
@@ -897,7 +898,7 @@ guarantees. All are off by default; enable per-agent in the manifest:
   v0.9) — proxied calls are validated against the upstream tool's
   `inputSchema` before forwarding; pattern-based argument filters can block
   or alert on values, with optional base64/url decoding. Since v1.24.0 decoding finds
-  base64 anywhere in a value (after a prefix, wrapped, unpadded), in any step order, and a
+  base64 inside a value (after a separated prefix, wrapped, unpadded), in any step order, and a
   rule's `fields` match an `mcp_proxy` parameter by its upstream name too. See
   `docs/manifest-schema.md` and `docs/threat-model.md` for the documented limits.
 - **Human-in-the-loop approval** (`hitl:`, v1.1) — operator-gated tool

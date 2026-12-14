@@ -474,12 +474,18 @@ def _key_looks_sensitive(key: str) -> bool:
     normalised = _normalise_key(key)
     if normalised.lower() in _SENSITIVE_KEYS:
         return True
-    return normalised.endswith(_SENSITIVE_SUFFIXES)
+    if normalised.endswith(_SENSITIVE_SUFFIXES):
+        return True
+    # Without the camelCase split too: "DB_PaSSWORD" splits to "DB_PA_SSWORD", which the
+    # suffix test would miss, and the pre-1.24.0 plain upper-casing caught it.
+    return _KEY_SEPARATOR_RE.sub("_", key).upper().endswith(_SENSITIVE_SUFFIXES)
 
 
 def _sanitize_value(value: Any, key: str = "") -> Any:
     """Redact or truncate a single argument value."""
-    if key and _key_looks_sensitive(key):
+    # A bool is never a secret, and hiding one hides security toggles ("skipAuth": true)
+    # whose names end like a secret's.
+    if key and _key_looks_sensitive(key) and not isinstance(value, bool):
         return "<redacted>"
     if isinstance(value, bytes):
         return f"<binary {len(value)} bytes>"

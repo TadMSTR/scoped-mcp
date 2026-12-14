@@ -41,17 +41,21 @@ MIN_RUN = 8
 
 _RUN = {
     "base64": re.compile(rf"[A-Za-z0-9+/]{{{MIN_RUN},}}+=*+"),
-    "urlsafe_base64": re.compile(rf"[A-Za-z0-9_-]{{{MIN_RUN},}}+=*+"),
+    # Also "+" and "/": urlsafe_b64decode always accepted standard-alphabet input too.
+    "urlsafe_base64": re.compile(rf"[A-Za-z0-9_+/-]{{{MIN_RUN},}}+=*+"),
 }
 _ALPHABET = {
     "base64": re.compile(r"[A-Za-z0-9+/]*+=*+"),
-    "urlsafe_base64": re.compile(r"[A-Za-z0-9_-]*+=*+"),
+    "urlsafe_base64": re.compile(r"[A-Za-z0-9_+/-]*+=*+"),
 }
 _WHITESPACE = re.compile(r"\s++")
 # A line break with the horizontal whitespace around it: wrapped base64 continues across it.
 # Starts only where a run of blanks starts, so a long blank run without a line break is
 # scanned once, not again from each of its positions.
 _LINE_BREAK = re.compile(r"(?<![ \t])[ \t]*+(?:\r\n|\r|\n)[ \t]*+")
+
+
+_URLSAFE_TO_STANDARD = str.maketrans("-_", "+/")
 
 
 class Unscannable(Exception):
@@ -68,7 +72,7 @@ def _decode_run(run: str, step: str) -> str | None:
     padded = body + "=" * (-len(body) % 4)
     try:
         if step == "urlsafe_base64":
-            raw = base64.b64decode(padded, altchars=b"-_", validate=True)
+            raw = base64.b64decode(padded.translate(_URLSAFE_TO_STANDARD), validate=True)
         else:
             raw = base64.b64decode(padded, validate=True)
     except (ValueError, binascii.Error):
@@ -114,8 +118,14 @@ def _step_outputs(value: str, step: str) -> Iterable[str]:
 def decode_candidates(value: str, steps: Iterable[str]) -> list[str]:
     """``[value, *every decoding of it]`` under ``steps``, in any order.
 
+    One round runs per listed step, and each round applies every distinct step to every
+    decoding from the round before. So ``[base64, url]`` and ``[url, base64]`` are
+    equivalent, and listing a step twice (``[base64, base64]``) adds a round, which
+    reaches base64 nested in base64.
+
     Raises ``Unscannable`` when the decodings together exceed ``MAX_DECODED_BYTES``.
     """
+    steps = list(steps)
     distinct = list(dict.fromkeys(steps))
     candidates = [value]
     if not distinct:
@@ -123,7 +133,7 @@ def decode_candidates(value: str, steps: Iterable[str]) -> list[str]:
     seen = {value}
     frontier = [value]
     total = 0
-    for _ in range(len(distinct)):
+    for _ in range(len(steps)):
         produced: list[str] = []
         for candidate in frontier:
             for step in distinct:

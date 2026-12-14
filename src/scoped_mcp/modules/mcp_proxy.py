@@ -252,7 +252,7 @@ def _needs_remote_ref(schema: dict[str, Any]) -> bool:
         spec, root = _schema_resource(schema)
         # Crawled once, so every embedded $id is registered up front. An uncrawled
         # registry crawls the whole schema again on each lookup that misses, which made
-        # this walk quadratic in embedded-$id refs (#1707 CR-04).
+        # this walk quadratic in embedded-$id refs.
         uri = root.id() or ""
         registry = referencing.Registry(retrieve=_record).with_resource(uri, root).crawl()
         _walk_refs(registry.resolver(base_uri=uri), root, spec)

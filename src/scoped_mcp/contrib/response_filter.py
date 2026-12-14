@@ -274,8 +274,8 @@ def _filter_content_block(
     ):
         # A real BlobResourceContents, or a `blob` riding as an extra field on a resource
         # that also has `text` (not valid MCP; mcp.types parses it as TextResourceContents).
-        # Both get the blob treatment, so the extra cannot fall to the 64 KiB nested-decode
-        # path and go out unscanned (audit R3-01).
+        # Both get the blob treatment, so the extra cannot go out through the string-leaf
+        # decode path instead of the blob scan (audit R3-01).
         if _is_text_mime(block.resource.mimeType):
             _scan_text_blob(blob, rules, tool_name, agent_id)
         payload_holder, payload_key = dumped["resource"], "blob"

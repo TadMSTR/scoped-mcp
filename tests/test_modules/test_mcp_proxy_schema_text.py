@@ -1,5 +1,4 @@
-"""Upstream schema text never reaches the agent unfiltered, and schema work is linear
-(scoped-mcp-hardening-2026-12 part 2, R6 and R10).
+"""Upstream schema text never reaches the agent unfiltered, and schema work is linear.
 
 jsonschema builds ``ValidationError.message`` from the schema: ``enum`` lists the upstream's
 values, ``const`` and ``pattern`` quote them, ``not`` prints the whole subschema, and a
@@ -197,7 +196,7 @@ def test_invalid_schema_in_the_cache_fails_closed_without_its_text() -> None:
     assert MARKER not in str(err.value)
 
 
-# ── a builtin TimeoutError the deadline did not raise (#1707 F-07) ───────────
+# ── a builtin TimeoutError the deadline did not raise ───────────
 
 
 @pytest.mark.parametrize("call_timeout", [None, 30])
@@ -223,7 +222,7 @@ def test_client_timeout_error_is_wrapped_as_upstream_error() -> None:
     assert err.value.upstream_text == "slow upstream"
 
 
-# ── R10: schema work is linear in embedded-$id refs (#1707 CR-04) ────────────
+# ── schema work is linear in embedded-$id refs ────────────
 
 
 def _embedded_id_schema(n: int) -> dict:
@@ -291,3 +290,43 @@ def test_validation_log_line_carries_no_argument_value(prop: dict) -> None:
     assert failed, "the failure was not logged, so the test proves nothing"
     assert _SENTINEL not in repr(failed)
     assert failed[0]["argument_keys"] == ["mode"]
+
+
+# ── only identifier-shaped required names are echoed; the invalid-schema log line ──
+
+
+@pytest.mark.parametrize(
+    "name",
+    [f"{SECRET} {MARKER}", "a" * 65, "x" + SECRET.replace("-", " ")],
+    ids=["spaces", "65-chars", "non-identifier"],
+)
+def test_required_names_that_are_not_identifiers_are_not_echoed(name: str) -> None:
+    schema = {"type": "object", "required": ["mode", name]}
+    mod = _module([_tool("t", schema)])
+    with pytest.raises(_ProxyValidationError) as err:
+        mod._validate_arguments("t", {})
+    text = str(err.value)
+    assert "required" in text, "the required check did not fail, so the test proves nothing"
+    assert name not in text
+
+
+def test_a_64_char_required_name_is_echoed() -> None:
+    name = "a" * 64
+    mod = _module([_tool("t", {"type": "object", "required": [name]})])
+    with pytest.raises(_ProxyValidationError) as err:
+        mod._validate_arguments("t", {})
+    assert repr(name) in str(err.value)
+
+
+def test_invalid_schema_log_line_carries_no_schema_text() -> None:
+    from structlog.testing import capture_logs
+
+    mod = _module([_tool("t", {"type": "object"})])
+    mod._schemas["t"] = _INVALID_SCHEMA
+    with capture_logs() as logs, pytest.raises(_ProxyValidationError):
+        mod._validate_arguments("t", {"mode": "x"})
+    records = [r for r in logs if r.get("event") == "mcp_proxy_schema_invalid"]
+    assert records, "no mcp_proxy_schema_invalid record, so the test proves nothing"
+    for r in records:
+        assert SECRET not in repr(r)
+        assert MARKER not in repr(r)
