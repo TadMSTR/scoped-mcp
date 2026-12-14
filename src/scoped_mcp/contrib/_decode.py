@@ -12,11 +12,11 @@ Here:
   base64-alphabet run in it of at least ``MIN_RUN`` characters; line-wrapped base64 is
   joined first, at every alignment, so a prose word glued to its first line cannot shift
   the decode;
-- the steps are applied to every earlier candidate, up to as many rounds as there are
-  distinct steps, so their order in the list does not matter;
-- the total decoded text for one value is bounded by ``MAX_DECODED_BYTES``. Past it the
-  value cannot be fully scanned and ``Unscannable`` is raised: each filter fails closed
-  on it (the rule's action applies), never open.
+- one round runs per listed step, and each round applies every distinct step to every
+  candidate from the round before, so their order in the list does not matter;
+- the total decoded text for one value is bounded by ``MAX_DECODED_BYTES``, counted in
+  UTF-8 bytes. Past it the value cannot be fully scanned and ``Unscannable`` is raised:
+  each filter fails closed on it (the rule's action applies), never open.
 
 Work is linear in the value: every pass is a regex scan with possessive runs, and each
 round's output is bounded by the cap.
@@ -140,7 +140,9 @@ def decode_candidates(value: str, steps: Iterable[str]) -> list[str]:
                 for out in _step_outputs(candidate, step):
                     if out in seen:
                         continue
-                    total += len(out)
+                    # UTF-8 bytes, not characters: a non-ASCII decoding is up to 4 bytes
+                    # a character. surrogatepass: a raw value can carry lone surrogates.
+                    total += len(out.encode("utf-8", "surrogatepass"))
                     if total > MAX_DECODED_BYTES:
                         raise Unscannable
                     seen.add(out)

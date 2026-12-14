@@ -11,6 +11,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+import structlog.testing
 from mcp.types import TextContent, Tool
 
 from scoped_mcp.contrib.arg_filter import ArgumentFilterMiddleware
@@ -92,12 +93,36 @@ def test_ordinary_text_is_unchanged() -> None:
     assert _filtered(text) == text
 
 
-def test_value_too_large_to_scan_fails_closed(caplog: pytest.LogCaptureFixture) -> None:
+def test_value_too_large_to_scan_fails_closed() -> None:
     from scoped_mcp.contrib import _decode
 
     big = "QUFB" * (_decode.MAX_DECODED_BYTES // 2)  # decodes past the cap
-    out = _filtered(big)
+    with structlog.testing.capture_logs() as logs:
+        out = _filtered(big)
     assert out == "[REDACTED]"
+    unscannable = [r for r in logs if r["event"] == "response_filter_unscannable"]
+    assert len(unscannable) == 1
+    assert unscannable[0]["tool"] == "tool"
+    assert unscannable[0]["filter_name"] == _LEAK["name"]
+    assert "QUFB" not in str(unscannable[0])
+
+
+def test_decode_cap_counts_utf8_bytes_not_characters() -> None:
+    from scoped_mcp.contrib._decode import MAX_DECODED_BYTES, Unscannable, decode_candidates
+
+    # Under the cap in characters, over it in bytes ("é" is 2 bytes in UTF-8).
+    chars = MAX_DECODED_BYTES // 2 + 1
+    value = base64.b64encode(("é" * chars).encode()).decode()
+    with pytest.raises(Unscannable):
+        decode_candidates(value, ["base64"])
+    ascii_value = base64.b64encode(b"e" * chars).decode()
+    assert len(decode_candidates(ascii_value, ["base64"])) == 2
+
+
+def test_decode_cap_counts_a_lone_surrogate_without_raising() -> None:
+    from scoped_mcp.contrib._decode import decode_candidates
+
+    assert decode_candidates("\ud800 %41", ["url"]) == ["\ud800 %41", "\ud800 A"]
 
 
 def test_unscannable_value_under_a_block_rule_blocks() -> None:

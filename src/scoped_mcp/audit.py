@@ -170,9 +170,10 @@ _SENSITIVE_SUFFIXES = (
     "_PASSWD",
     "_APIKEY",
 )
-# Suffixes that also match glued on, with no separator: PGPASSWORD, MYSQLPASSWD. Bare
-# PWD/PASS are left out: PWD is usually a working directory, and *PASS ends "bypass".
-_GLUED_SENSITIVE_SUFFIXES = ("PASSWORD", "PASSWD")
+# Suffixes that also match glued on, with no separator: PGPASSWORD, MYSQLPASSWD,
+# REDIS_REQUIREPASS. Bare PWD/PASS are left out: PWD is usually a working directory, and
+# *PASS ends "bypass". An exact "pass" key is in _SENSITIVE_KEYS instead.
+_GLUED_SENSITIVE_SUFFIXES = ("PASSWORD", "PASSWD", "REQUIREPASS")
 _SENSITIVE_KEYS = frozenset(
     {
         "authorization",
@@ -182,7 +183,9 @@ _SENSITIVE_KEYS = frozenset(
         "password",
         "passwd",
         "passphrase",
+        "pass",
         "requirepass",
+        "masterauth",
         "token",
         "secret",
         "api_key",

@@ -142,8 +142,9 @@ def _apply_rule_to_string(
 
     For ``block`` and ``warn`` matches, the match is detected across decode
     candidates. For ``redact``, the substitution is applied to the raw (original)
-    string to avoid returning decoded content to the caller; when only a decoded
-    candidate matched, or the value could not be scanned, the whole value is replaced.
+    string to avoid returning decoded content to the caller; when any decoded
+    candidate matched (whether or not the raw value matched too), or the value could
+    not be scanned, the whole value is replaced.
     """
     where = _rule_match(value, rule, tool_name, agent_id)
     if where is not None:

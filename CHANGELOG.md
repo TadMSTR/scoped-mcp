@@ -30,7 +30,7 @@ review of 1.23.0.
   step and applies every step to every earlier decoding, so the order of `decode` entries
   no longer matters (a repeated step still adds a round). `urlsafe_base64` accepts `+` and
   `/` as before. A value whose
-  decodings exceed 4 MiB counts as a match (logged as `unscannable`) where an oversized
+  decodings exceed 4 MiB (counted in UTF-8 bytes) counts as a match (logged as `unscannable`) where an oversized
   decode used to be skipped. The 64 KiB decode cap is gone.
 - **mcp_proxy: an invalid `inputSchema` is refused at discovery.** A tool whose schema
   fails JSON Schema's own check is logged as `mcp_proxy_tool_refused` instead of failing
@@ -46,8 +46,9 @@ review of 1.23.0.
   pattern and value passes.
 - **Key-based redaction missed camelCase and header-style names.** Names are normalised
   first (camelCase split, `-` and `.` read as `_`), and `PASSPHRASE`, `PASSWD` and `APIKEY`
-  suffixes are added, as are glued `PASSWORD`/`PASSWD` endings (`PGPASSWORD`) and
-  `requirepass`. This applies to audited arguments, the broker environment values
+  suffixes are added, as are glued `PASSWORD`/`PASSWD`/`REQUIREPASS` endings
+  (`PGPASSWORD`, `REDIS_REQUIREPASS`) and the exact keys `pass`, `requirepass` and
+  `masterauth`. This applies to audited arguments, the broker environment values
   collected for redaction, and the values the HITL approver hides. Names ending in `Key`
   (`sortKey`, say) are now redacted as `*_KEY` names already were. A `true`/`false` value
   is never hidden, so the HITL approver still shows a toggle such as `skipAuth: true`.

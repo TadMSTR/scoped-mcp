@@ -283,6 +283,23 @@ def test_key_equal_to_a_substituted_value_is_not_shown(
     assert "'TOKEN'" not in str(exc.value)
 
 
+def test_key_containing_a_substituted_value_is_not_shown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The key is longer than the substituted value and contains it, and appears literally
+    # in the source: only the "value inside key" check holds it back.
+    monkeypatch.setenv("PROBE_SEED", "sekritval")
+    doc = (
+        "agent_type: research\nmodules: {}\n"
+        "note: sekritvalx\n"
+        "m:\n  ${PROBE_SEED}x: 1\n  sekritvalx: 2\n"
+    )
+    with pytest.raises(ManifestError) as exc:
+        load_manifest(_write(tmp_path, doc))
+    assert "<key not shown>" in str(exc.value)
+    assert "sekritval" not in str(exc.value)
+
+
 @pytest.mark.parametrize("key", ["k" * 65, "two words", "a:b"])
 def test_key_that_is_not_a_plain_name_is_not_shown(tmp_path: Path, key: str) -> None:
     # In the source, and no ${VAR} in play: only the plain-name check holds it back.
