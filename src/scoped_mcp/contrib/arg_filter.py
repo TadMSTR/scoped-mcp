@@ -29,27 +29,33 @@ Hardening (security review pre-checks):
   fails the manifest at startup, not at first call. ReDoS exposure is bounded
   primarily by the input-size cap below — Python's stdlib ``re`` has no native
   per-match timeout. Operator-supplied patterns are trusted; review them.
-- Base64 decode results are capped at ``_MAX_DECODED_BYTES`` (64 KiB). Larger
-  candidates are matched against the raw string only — the decoded form is
-  skipped, not truncated, to avoid silent partial scans.
+- ``decode`` steps find encoded text anywhere in a value (``_decode``): base64 after a
+  prefix or inside prose, line-wrapped or unpadded, and each step is applied to every
+  earlier decoding, so their order does not matter. A value whose decodings exceed
+  ``_decode.MAX_DECODED_BYTES`` cannot be fully scanned and counts as a match: a block
+  rule blocks it (fail closed).
+- ``fields`` name a parameter as the upstream tool declares it or as scoped-mcp exposes
+  it. mcp_proxy rewrites upstream names that are not Python identifiers (``file-path``
+  becomes ``file_path``, ``from`` becomes ``from_``); either form matches. A field that
+  matches no parameter of any registered tool is warned about at startup.
 
 Auto-registered when ``argument_filters`` is present in the manifest.
 """
 
 from __future__ import annotations
 
-import base64
+import contextlib
+import inspect
 import re
-import urllib.parse
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Literal
 
 import structlog
 
-logger = structlog.get_logger("audit")
+from ._decode import Unscannable, decode_candidates
 
-_MAX_DECODED_BYTES = 64 * 1024  # 64 KiB cap on base64-decoded content
+logger = structlog.get_logger("audit")
 
 Action = Literal["block", "warn"]
 DecodeStep = Literal["base64", "urlsafe_base64", "url"]
@@ -90,54 +96,19 @@ def _compile_rule(rule: dict[str, Any]) -> _CompiledRule:
     return _CompiledRule(name=name, pattern=compiled, fields=fields, action=action, decode=decode)
 
 
-def _b64_decode(value: str, urlsafe: bool) -> str | None:
-    """Return decoded value or None if input would exceed cap or fails to decode."""
-    # Reject candidates that would decode to >64 KiB before doing the work.
-    # base64 inflates by ~4/3 → an N-char input decodes to ~3N/4 bytes.
-    if (len(value) * 3) // 4 > _MAX_DECODED_BYTES:
-        return None
-    try:
-        if urlsafe:
-            # urlsafe_b64decode requires correct padding; pad up to a multiple of 4.
-            padded = value + "=" * (-len(value) % 4)
-            decoded = base64.urlsafe_b64decode(padded)
-        else:
-            decoded = base64.b64decode(value, validate=True)
-    except (ValueError, base64.binascii.Error):
-        return None
-    if len(decoded) > _MAX_DECODED_BYTES:
-        return None
-    return decoded.decode("utf-8", errors="replace")
-
-
 def _candidate_strings(value: str, decode_steps: list[DecodeStep]) -> list[str]:
-    """Return [raw, *each successful decode of raw]. Decode failures are skipped."""
-    candidates = [value]
-    current = value
-    for step in decode_steps:
-        if step == "url":
-            try:
-                current = urllib.parse.unquote(current)
-            except Exception:
-                continue
-        elif step == "base64":
-            decoded = _b64_decode(current, urlsafe=False)
-            if decoded is None:
-                continue
-            current = decoded
-        elif step == "urlsafe_base64":
-            decoded = _b64_decode(current, urlsafe=True)
-            if decoded is None:
-                continue
-            current = decoded
-        candidates.append(current)
-    return candidates
+    """``[raw, *every decoding of raw]`` under the rule's steps, in any order.
+
+    Raises ``Unscannable`` when the decodings are too large to scan.
+    """
+    return decode_candidates(value, decode_steps)
 
 
-def _field_matches(field_name: str, rule_fields: list[str]) -> bool:
+def _field_matches(names: tuple[str, ...], rule_fields: list[str]) -> bool:
+    """True if the rule covers a parameter known by any of ``names``."""
     if "*" in rule_fields:
         return True
-    return field_name in rule_fields
+    return any(name in rule_fields for name in names)
 
 
 def _iter_string_fields(kwargs: dict[str, Any]) -> list[tuple[str, str]]:
@@ -176,17 +147,63 @@ class ArgumentFilterMiddleware:
 
     def __init__(self, rules: list[dict[str, Any]], agent_id: str) -> None:
         compiled = [_compile_rule(r) for r in rules]
+        self._rules = compiled
         # Stable partition: blocks first (preserving original order), then warns.
         self._block_rules = [r for r in compiled if r.action == "block"]
         self._warn_rules = [r for r in compiled if r.action == "warn"]
         self._agent_id = agent_id
+        # {tool_name: {exposed parameter name: upstream name}}, for tools whose module
+        # renamed parameters (mcp_proxy). Filled by register_tool().
+        self._aliases: dict[str, dict[str, str]] = {}
+        # Every parameter name, exposed and upstream, of every registered tool.
+        self._known_params: set[str] = set()
 
-    def _scan(self, rule: _CompiledRule, fields: list[tuple[str, str]]) -> tuple[str, str] | None:
-        """Return (field_name, candidate_label) of the first match or None."""
+    def register_tool(self, tool_name: str, method: Callable[..., Any]) -> None:
+        """Record a registered tool's parameter names, and any upstream names behind them.
+
+        The middleware sees arguments under the names the handler exposes. A module that
+        exposes renamed parameters says so with ``_param_aliases`` (exposed -> upstream)
+        on the method; mcp_proxy does. Called by the registry for every tool.
+        """
+        aliases = getattr(method, "_param_aliases", None) or {}
+        if aliases:
+            self._aliases[tool_name] = dict(aliases)
+        self._known_params.update(aliases.values())
+        with contextlib.suppress(TypeError, ValueError):
+            self._known_params.update(inspect.signature(method).parameters)
+
+    def warn_unmatched_fields(self, ops: Any) -> None:
+        """Warn, once per rule and field, for a field that names no registered parameter.
+
+        Such a rule never fires: usually a typo, or a name the upstream does not use.
+        """
+        for rule in self._rules:
+            for field in rule.fields:
+                if field != "*" and field not in self._known_params:
+                    ops.warning(
+                        "argument_filter_field_matches_no_parameter",
+                        filter_name=rule.name,
+                        field=field,
+                        hint="the rule never inspects this field; check its spelling",
+                    )
+
+    def _scan(
+        self, rule: _CompiledRule, tool_name: str, fields: list[tuple[str, str]]
+    ) -> tuple[str, str] | None:
+        """Return (field_name, candidate_label) of the first match or None.
+
+        A value too large to scan is reported as a match, labelled ``unscannable``.
+        """
+        aliases = self._aliases.get(tool_name, {})
         for field_name, value in fields:
-            if not _field_matches(field_name, rule.fields):
+            names = (field_name, aliases[field_name]) if field_name in aliases else (field_name,)
+            if not _field_matches(names, rule.fields):
                 continue
-            for idx, candidate in enumerate(_candidate_strings(value, rule.decode)):
+            try:
+                candidates = _candidate_strings(value, rule.decode)
+            except Unscannable:
+                return field_name, "unscannable"
+            for idx, candidate in enumerate(candidates):
                 if rule.pattern.search(candidate) is not None:
                     label = "raw" if idx == 0 else "decoded"
                     return field_name, label
@@ -206,7 +223,7 @@ class ArgumentFilterMiddleware:
         # Blocks first — short-circuit on the first hit so a downstream warn
         # cannot mask a block rejection in the audit log.
         for rule in self._block_rules:
-            hit = self._scan(rule, fields)
+            hit = self._scan(rule, tool_name, fields)
             if hit is not None:
                 field_name, candidate_label = hit
                 logger.warning(
@@ -227,7 +244,7 @@ class ArgumentFilterMiddleware:
 
         # Warns are advisory — log every hit but don't short-circuit.
         for rule in self._warn_rules:
-            hit = self._scan(rule, fields)
+            hit = self._scan(rule, tool_name, fields)
             if hit is not None:
                 field_name, candidate_label = hit
                 logger.warning(

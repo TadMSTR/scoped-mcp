@@ -1366,6 +1366,11 @@ class McpProxyModule(ToolModule):
         # Required by @audited — it uses fn.__self__ to find agent_ctx.
         proxy_call.__self__ = module
 
+        # Exposed parameter name -> upstream name, for the argument filter: a rule may
+        # name the parameter as the upstream declares it (``file-path``), while the
+        # middleware sees the exposed name (``file_path``).
+        proxy_call._param_aliases = dict(_rename)
+
         return proxy_call
 
     def get_tool_methods(self, mode: Any) -> list[Any]:

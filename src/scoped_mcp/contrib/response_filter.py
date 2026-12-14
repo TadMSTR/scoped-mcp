@@ -26,6 +26,9 @@ Behavior:
 - ``warn`` lets the response through but logs a warning.
 - ``redact`` substitutes matched content in string fields with ``[REDACTED]``.
 - Values are NEVER logged — only ``filter_name`` and ``tool_name``.
+- ``decode`` steps find encoded text anywhere in a string (``_decode``): base64 inside
+  prose or JSON, line-wrapped or unpadded, in any step order. A string whose decodings
+  are too large to scan fails closed: the rule's action applies, as for a match.
 
 Auto-registered when ``response_filters`` is present in the manifest and
 ``configure_audit(response_filter=...)`` is called at startup.
@@ -35,7 +38,6 @@ from __future__ import annotations
 
 import base64
 import re
-import urllib.parse
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -49,10 +51,11 @@ from mcp.types import (
 )
 from pydantic import ValidationError
 
+from ._decode import Unscannable, decode_candidates
+
 logger = structlog.get_logger("audit")
 
 _REDACT_PLACEHOLDER = "[REDACTED]"
-_MAX_DECODED_BYTES = 64 * 1024  # 64 KiB cap, matching arg_filter.py
 # Text-typed blobs are primary content, not a speculative decode candidate, so they get a
 # larger cap. Above it the blob cannot be scanned and the response is blocked (audit R2-02).
 _MAX_TEXT_BLOB_BYTES = 4 * 1024 * 1024
@@ -92,45 +95,41 @@ def _compile_rule(rule: dict[str, Any]) -> _CompiledRule:
     return _CompiledRule(name=name, pattern=compiled, action=action, decode=decode)
 
 
-def _b64_decode(value: str, urlsafe: bool, max_bytes: int = _MAX_DECODED_BYTES) -> str | None:
-    """Decode base64 value or return None if oversized or malformed."""
-    if (len(value) * 3) // 4 > max_bytes:
+def _b64_decode_blob(value: str) -> str | None:
+    """Strictly decode a text-typed blob, or None if it is oversized or malformed."""
+    if (len(value) * 3) // 4 > _MAX_TEXT_BLOB_BYTES:
         return None
     try:
-        if urlsafe:
-            padded = value + "=" * (-len(value) % 4)
-            decoded = base64.urlsafe_b64decode(padded)
-        else:
-            decoded = base64.b64decode(value, validate=True)
+        decoded = base64.b64decode(value, validate=True)
     except (ValueError, base64.binascii.Error):
         return None
-    if len(decoded) > max_bytes:
+    if len(decoded) > _MAX_TEXT_BLOB_BYTES:
         return None
     return decoded.decode("utf-8", errors="replace")
 
 
-def _candidate_strings(value: str, decode: list[DecodeStep]) -> list[str]:
-    """Return [raw, *each successful decode]. Decode failures are silently skipped."""
-    candidates = [value]
-    current = value
-    for step in decode:
-        if step == "url":
-            try:
-                current = urllib.parse.unquote(current)
-            except Exception:
-                continue
-        elif step == "base64":
-            decoded = _b64_decode(current, urlsafe=False)
-            if decoded is None:
-                continue
-            current = decoded
-        elif step == "urlsafe_base64":
-            decoded = _b64_decode(current, urlsafe=True)
-            if decoded is None:
-                continue
-            current = decoded
-        candidates.append(current)
-    return candidates
+def _rule_match(
+    value: str, rule: _CompiledRule, tool_name: str, agent_id: str
+) -> Literal["raw", "decoded"] | None:
+    """Where the rule's pattern matches: ``raw`` (the value only), ``decoded`` (some
+    decoding of it), or None.
+
+    A value whose decodings are too large to scan counts as ``decoded`` (fail closed),
+    with its own log line so an operator can tell it from a real match.
+    """
+    try:
+        candidates = decode_candidates(value, rule.decode)
+    except Unscannable:
+        logger.warning(
+            "response_filter_unscannable",
+            agent_id=agent_id,
+            tool=tool_name,
+            filter_name=rule.name,
+        )
+        return "decoded"
+    if any(rule.pattern.search(c) is not None for c in candidates[1:]):
+        return "decoded"
+    return "raw" if rule.pattern.search(value) is not None else None
 
 
 def _apply_rule_to_string(
@@ -144,12 +143,10 @@ def _apply_rule_to_string(
     For ``block`` and ``warn`` matches, the match is detected across decode
     candidates. For ``redact``, the substitution is applied to the raw (original)
     string to avoid returning decoded content to the caller; when only a decoded
-    candidate matched, the whole value is replaced.
+    candidate matched, or the value could not be scanned, the whole value is replaced.
     """
-    for candidate in _candidate_strings(value, rule.decode):
-        if rule.pattern.search(candidate) is None:
-            continue
-
+    where = _rule_match(value, rule, tool_name, agent_id)
+    if where is not None:
         if rule.action == "block":
             logger.warning(
                 "response_filter_blocked",
@@ -171,11 +168,13 @@ def _apply_rule_to_string(
             return value  # unchanged
 
         if rule.action == "redact":
-            # Redact on the original value, not the decoded candidate. If only a decoded
+            # Redact on the original value, not the decoded candidate. If a decoded
             # candidate matched (e.g. a base64-encoded credential), the raw string holds
-            # nothing to substitute — replace the whole value, or the secret goes out
-            # unchanged under a log line claiming it was redacted (audit R2-01).
-            if rule.pattern.search(value) is not None:
+            # nothing to substitute for it — replace the whole value, or the secret goes
+            # out unchanged under a log line claiming it was redacted (audit R2-01). That
+            # holds even when the raw value matched too: substituting the raw match
+            # would leave the encoded one.
+            if where == "raw":
                 redacted = rule.pattern.sub(_REDACT_PLACEHOLDER, value)
             else:
                 redacted = _REDACT_PLACEHOLDER
@@ -186,8 +185,6 @@ def _apply_rule_to_string(
                 filter_name=rule.name,
             )
             return redacted
-
-        break  # unreachable, but satisfies exhaustiveness
 
     return value
 
@@ -232,7 +229,7 @@ def _scan_text_blob(
     Redacting inside base64 is not meaningful, so ``redact`` escalates to ``block`` here.
     A blob that cannot be decoded (over ``_MAX_TEXT_BLOB_BYTES``, or malformed) blocks too.
     """
-    decoded = _b64_decode(blob, urlsafe=False, max_bytes=_MAX_TEXT_BLOB_BYTES)
+    decoded = _b64_decode_blob(blob)
     if decoded is None:
         # Over the text-blob cap or not valid base64: it cannot be scanned, so it does not
         # go out (audit R2-02).
@@ -241,18 +238,17 @@ def _scan_text_blob(
         # decoder. Audit: 2026-10-11/scoped-mcp-proxy-content-1070 R3-02.
         _block_response("text-blob-unscannable", tool_name, agent_id)
     for rule in rules:
-        for candidate in _candidate_strings(decoded, rule.decode):
-            if rule.pattern.search(candidate) is None:
-                continue
-            if rule.action == "warn":
-                logger.warning(
-                    "response_filter_warning",
-                    agent_id=agent_id,
-                    tool=tool_name,
-                    filter_name=rule.name,
-                )
-                break
-            _block_response(rule.name, tool_name, agent_id)
+        if _rule_match(decoded, rule, tool_name, agent_id) is None:
+            continue
+        if rule.action == "warn":
+            logger.warning(
+                "response_filter_warning",
+                agent_id=agent_id,
+                tool=tool_name,
+                filter_name=rule.name,
+            )
+            continue
+        _block_response(rule.name, tool_name, agent_id)
 
 
 def _filter_content_block(

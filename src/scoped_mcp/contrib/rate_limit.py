@@ -8,9 +8,14 @@ Manifest config:
     rate_limits:
       global: 200/minute          # all tools combined for this agent
       per_tool:
-        filesystem.write_file: 20/minute
-        http_proxy.request: 50/minute
-        mcp_proxy.*: 100/minute   # glob patterns supported
+        filesystem_write_file: 20/minute
+        http_proxy_request: 50/minute
+        mcp_proxy_*: 100/minute   # glob patterns supported
+
+Each tool is limited by its most specific ``per_tool`` pattern (``select_per_tool``): an
+exact name beats any glob, and among globs the one with the most literal characters
+wins, manifest order breaking a tie. So a broad glob never cancels a tighter limit
+named for one tool, whichever comes first in the manifest.
 
 Auto-registered when rate_limits is present in the manifest (no manual wiring needed).
 """
@@ -18,7 +23,8 @@ Auto-registered when rate_limits is present in the manifest (no manual wiring ne
 from __future__ import annotations
 
 import fnmatch
-from collections.abc import Callable
+import re
+from collections.abc import Callable, Iterable
 from typing import Any
 
 import structlog
@@ -32,6 +38,34 @@ _UNIT_SECONDS = {
     "minute": 60,
     "hour": 3600,
 }
+
+
+# fnmatch's wildcards: `*`, `?`, and a `[...]` class (a `]` straight after `[` or `[!` is
+# a literal member of the class).
+_GLOB_WILDCARD_RE = re.compile(r"\*|\?|\[!?\]?[^\]]*\]")
+
+
+def _specificity(pattern: str) -> tuple[bool, int]:
+    """(is an exact name, count of literal characters) — larger is more specific."""
+    literal = _GLOB_WILDCARD_RE.sub("", pattern)
+    return literal == pattern, len(literal)
+
+
+def select_per_tool(tool_name: str, patterns: Iterable[str]) -> str | None:
+    """The ``per_tool`` pattern that limits ``tool_name``: the most specific match.
+
+    An exact name beats any glob; among globs, the one with the most literal characters
+    wins; a tie goes to the pattern listed first. None if no pattern matches.
+    """
+    best: str | None = None
+    best_key: tuple[bool, int] | None = None
+    for pattern in patterns:
+        if not fnmatch.fnmatchcase(tool_name, pattern):
+            continue
+        key = _specificity(pattern)
+        if best_key is None or key > best_key:
+            best, best_key = pattern, key
+    return best
 
 
 def _parse_rate(spec: str) -> tuple[int, int]:
@@ -66,26 +100,28 @@ class RateLimitMiddleware:
         self._global_limit = _parse_rate(global_limit) if global_limit else None
         # The spec as written in the manifest, quoted back in a refusal.
         self._global_spec = global_limit
-        # Preserve insertion order — first match wins for glob patterns
-        self._per_tool: list[tuple[str, int, int, str]] = []
+        # Insertion order is kept: it breaks a specificity tie (select_per_tool).
+        self._per_tool: dict[str, tuple[int, int, str]] = {}
         for pattern, spec in (per_tool or {}).items():
             lim, win = _parse_rate(spec)
-            self._per_tool.append((pattern, lim, win, spec))
+            self._per_tool[pattern] = (lim, win, spec)
 
     def _global_key(self) -> str:
         return "rate:global"
 
     def _match_per_tool(self, tool_name: str) -> tuple[str, int, int, str] | None:
-        """Return (counter_key, limit, window_seconds, spec) for the first matching pattern.
+        """Return (counter_key, limit, window_seconds, spec) for the most specific pattern.
 
         The counter key is derived from the PATTERN, not the individual tool name, so that
-        glob patterns like 'mcp_proxy.*' share a single sliding window across all matching tools.
+        glob patterns like 'mcp_proxy_*' share a single sliding window across all matching
+        tools.
         """
-        for pattern, lim, win, spec in self._per_tool:
-            if fnmatch.fnmatch(tool_name, pattern):
-                # Use sanitized pattern as key so all tools matching the pattern share a counter
-                return f"rate:{_sanitize_key_component(pattern)}", lim, win, spec
-        return None
+        pattern = select_per_tool(tool_name, self._per_tool)
+        if pattern is None:
+            return None
+        lim, win, spec = self._per_tool[pattern]
+        # Use sanitized pattern as key so all tools matching the pattern share a counter
+        return f"rate:{_sanitize_key_component(pattern)}", lim, win, spec
 
     async def _increment(self, key: str, window: int, limit: int) -> IncrementResult:
         """increment_detailed() when the backend has it, else the 1.19 two-tuple form."""
