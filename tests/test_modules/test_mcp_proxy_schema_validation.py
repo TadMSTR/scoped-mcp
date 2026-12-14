@@ -535,7 +535,17 @@ def test_non_dict_branch_widens_instead_of_letting_a_sibling_narrow(
     Same failure class as the $ref case: dropping a branch the mapping cannot read and
     then annotating whatever is left publishes a narrower schema than the upstream
     declared.
+
+    Such a schema fails ``check_schema``, so since 1.24.0 discovery refuses the tool
+    (part 2, R6) and the mapping is checked on ``_signature_from_schema`` directly.
     """
     module, _ = non_dict_branch_module
-    method = module._proxy_methods[0]
-    assert method.__signature__.parameters["task_id"].annotation is not str
+    assert module._proxy_methods == []
+    assert module._refused_names == ["task_get"]
+    schema = {
+        "type": "object",
+        "properties": {"task_id": {"anyOf": ["not-a-dict", {"type": "string"}]}},
+        "required": ["task_id"],
+    }
+    sig, _ = McpProxyModule._signature_from_schema(schema)
+    assert sig.parameters["task_id"].annotation is not str

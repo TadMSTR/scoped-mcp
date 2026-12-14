@@ -249,12 +249,13 @@ def _needs_remote_ref(schema: dict[str, Any]) -> bool:
         raise LookupError("remote $ref retrieval is disabled")
 
     try:
-        spec = referencing.jsonschema.specification_with(
-            str(schema.get("$schema", "")), default=referencing.jsonschema.DRAFT202012
-        )
-        root = spec.create_resource(schema)
-        resolver = referencing.Registry(retrieve=_record).resolver_with_root(root)
-        _walk_refs(resolver, root, spec)
+        spec, root = _schema_resource(schema)
+        # Crawled once, so every embedded $id is registered up front. An uncrawled
+        # registry crawls the whole schema again on each lookup that misses, which made
+        # this walk quadratic in embedded-$id refs (#1707 CR-04).
+        uri = root.id() or ""
+        registry = referencing.Registry(retrieve=_record).with_resource(uri, root).crawl()
+        _walk_refs(registry.resolver(base_uri=uri), root, spec)
     except Exception:
         # Too odd to walk: fall back to the text of the refs. Too deep for that as well:
         # refuse it, rather than let one tool's schema fail the module's discovery.
@@ -263,6 +264,61 @@ def _needs_remote_ref(schema: dict[str, Any]) -> bool:
         except RecursionError:
             return True
     return bool(attempted)
+
+
+def _schema_resource(schema: dict[str, Any]) -> tuple[Any, referencing.Resource]:
+    """The schema's dialect (its ``$schema``, else 2020-12) and the schema as a resource."""
+    spec = referencing.jsonschema.specification_with(
+        str(schema.get("$schema", "")), default=referencing.jsonschema.DRAFT202012
+    )
+    return spec, spec.create_resource(schema)
+
+
+def _build_validator(schema: dict[str, Any]) -> Any:
+    """A validator for ``schema``, built once and reused for every call.
+
+    Raises if the schema is not a valid JSON Schema (``check_schema``), so that is
+    found once, at discovery, instead of on every call. The registry is
+    ``_NO_REMOTE_REFS`` with this schema crawled into it: per-call validation against an
+    uncrawled registry was quadratic in embedded-``$id`` refs, the same as the ref walk.
+    """
+    cls = jsonschema.validators.validator_for(schema)
+    cls.check_schema(schema)
+    _, root = _schema_resource(schema)
+    registry = _NO_REMOTE_REFS.with_resource(root.id() or "", root).crawl()
+    return cls(schema, registry=registry)
+
+
+def _schema_refusal(schema: dict[str, Any]) -> str | None:
+    """Why a tool with this ``inputSchema`` is refused at discovery, or None.
+
+    Fixed text only: the schema is upstream-controlled, so none of it is quoted.
+    """
+    if _needs_remote_ref(schema):
+        return "inputSchema $ref cannot be resolved without a fetch"
+    try:
+        _build_validator(schema)
+    except Exception:
+        return "inputSchema is not a valid JSON Schema"
+    return None
+
+
+# A path element shown in a validation error: an identifier. Anything else is not echoed.
+_SHOWABLE_PATH_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
+
+
+def _describe_path(path: Any) -> str:
+    """``'a'[0]'b'`` style location of a failing value, built only from identifiers and
+    indexes, or ``the arguments`` for the top level."""
+    parts = []
+    for p in path:
+        if isinstance(p, int):
+            parts.append(f"[{p}]")
+        elif isinstance(p, str) and _SHOWABLE_PATH_RE.fullmatch(p):
+            parts.append(repr(p))
+        else:
+            parts.append("<key>")
+    return "".join(parts) or "the arguments"
 
 
 def _walk_refs(resolver: Any, resource: referencing.Resource, spec: Any) -> None:
@@ -302,8 +358,17 @@ def _has_non_fragment_ref(node: Any) -> bool:
     return False
 
 
-class _ProxyValidationError(ValueError):
-    """Raised when proxied arguments fail upstream inputSchema validation."""
+class _ProxyValidationError(UpstreamToolError, ValueError):
+    """Raised when proxied arguments fail upstream inputSchema validation.
+
+    The text is scoped-mcp's own (the failing keyword and an identifier-only path), never
+    jsonschema's message, which quotes the upstream schema. It is still an
+    ``UpstreamToolError``, so ``@audited`` runs it through the response filter, as it does
+    all text derived from an upstream.
+    """
+
+    def __str__(self) -> str:
+        return self.upstream_text
 
 
 def _decoded_len(b64: str) -> int:
@@ -541,6 +606,9 @@ class McpProxyModule(ToolModule):
         # on stdio reconnect via _refresh_schemas(). Used by proxy_call to validate arguments
         # against the upstream-declared JSON Schema before forwarding the call.
         self._schemas: dict[str, dict[str, Any] | None] = {}
+        # {upstream_tool_name: (schema, validator)}: the validator built for the schema
+        # object now in _schemas. Rebuilt whenever _schemas holds a different object.
+        self._validators: dict[str, tuple[dict[str, Any], Any]] = {}
 
         # The normalized names actually registered as proxy methods, in discovery order.
         # Kept separately from _schemas (which is keyed by the RAW upstream name) because
@@ -552,7 +620,8 @@ class McpProxyModule(ToolModule):
         # proxy registered.
         self._registered_names: list[str] = []
         # Normalized names of upstream tools refused at discovery because their schema
-        # needs a $ref only a fetch could resolve. Reported by tool_inventory().
+        # needs a $ref only a fetch could resolve, or is not a valid JSON Schema.
+        # Reported by tool_inventory().
         self._refused_names: list[str] = []
 
         # Discover tools synchronously at init time (before event loop starts).
@@ -654,13 +723,14 @@ class McpProxyModule(ToolModule):
             if safe and safe[0].isdigit():
                 safe = f"tool_{safe}"
             schema = _coerce_schema(getattr(upstream_tool, "inputSchema", None))
-            if schema is not None and _needs_remote_ref(schema):
-                # Refused here, once, rather than fetched on every call.
+            refusal = _schema_refusal(schema) if schema is not None else None
+            if refusal is not None:
+                # Refused here, once, rather than fetched (or failed) on every call.
                 _ops_log.warning(
                     "mcp_proxy_tool_refused",
                     module=self.name,
                     tool=safe,
-                    reason="inputSchema $ref cannot be resolved without a fetch",
+                    reason=refusal,
                 )
                 self._refused_names.append(safe)
                 continue
@@ -722,11 +792,12 @@ class McpProxyModule(ToolModule):
             # Never demote a known-strict schema to None.
             if new_schema is None and self._schemas.get(tool_name) is not None:
                 continue
-            if new_schema is not None and _needs_remote_ref(new_schema):
+            refusal = _schema_refusal(new_schema) if new_schema is not None else None
+            if refusal is not None:
                 _log.warning(
                     "mcp_proxy_schema_refresh_refused",
                     module=self.name,
-                    reason="inputSchema $ref cannot be resolved without a fetch",
+                    reason=refusal,
                 )
                 continue
             self._schemas[tool_name] = new_schema
@@ -896,12 +967,23 @@ class McpProxyModule(ToolModule):
         if errors:
             annotate_call(result_attrs_error=errors)
 
+    def _validator_for(self, upstream_tool_name: str, schema: dict[str, Any]) -> Any:
+        """The cached validator for ``schema``, built if the cache holds another schema."""
+        cached = self._validators.get(upstream_tool_name)
+        if cached is not None and cached[0] is schema:
+            return cached[1]
+        validator = _build_validator(schema)
+        self._validators[upstream_tool_name] = (schema, validator)
+        return validator
+
     def _validate_arguments(self, upstream_tool_name: str, kwargs: dict[str, Any]) -> None:
         """Validate kwargs against the cached upstream inputSchema.
 
-        On schema mismatch raises ``_ProxyValidationError``. Logs a warning to
-        the audit stream with the tool name, the validation error message, and
-        the *names* of the supplied arguments — never the values.
+        On schema mismatch raises ``_ProxyValidationError``, whose text names only the
+        failing keyword and where it failed: jsonschema's own message quotes the upstream
+        schema (``enum`` values, a ``const``, a ``pattern``, a whole ``not`` subschema).
+        Logs a warning to the audit stream with the tool name, the validation error
+        message, and the *names* of the supplied arguments — never the values.
         """
         schema = self._schemas.get(upstream_tool_name)
         if schema is None:
@@ -911,8 +993,24 @@ class McpProxyModule(ToolModule):
                 tool=upstream_tool_name,
             )
             return
+        safe = re.sub(r"[^a-zA-Z0-9_]", "_", upstream_tool_name)
         try:
-            jsonschema.validate(kwargs, schema, registry=_NO_REMOTE_REFS)
+            validator = self._validator_for(upstream_tool_name, schema)
+        except Exception as e:
+            # Discovery and refresh refuse such a schema, so only a cache edited some other
+            # way gets here. A SchemaError's text is the schema itself: never passed on.
+            _log.warning(
+                "mcp_proxy_schema_invalid",
+                module=self.name,
+                tool=upstream_tool_name,
+                error=type(e).__name__,
+            )
+            raise _ProxyValidationError(
+                f"mcp_proxy: arguments to {safe!r} could not be validated: "
+                "the upstream schema is not a valid JSON Schema"
+            ) from None
+        try:
+            error = jsonschema.exceptions.best_match(validator.iter_errors(kwargs))
         except referencing.exceptions.Unresolvable as e:
             # Discovery refuses such a schema, so only a cache edited some other way gets
             # here. Refused without the fetch, and without the ref's text.
@@ -923,21 +1021,32 @@ class McpProxyModule(ToolModule):
                 argument_keys=sorted(kwargs.keys()),
             )
             raise _ProxyValidationError(
-                f"mcp_proxy: arguments to {upstream_tool_name!r} could not be validated: "
+                f"mcp_proxy: arguments to {safe!r} could not be validated: "
                 "the upstream schema has a $ref that is not resolved locally"
             ) from e
-        except jsonschema.ValidationError as e:
-            _log.warning(
-                "mcp_proxy_schema_validation_failed",
-                module=self.name,
-                tool=upstream_tool_name,
-                validation_error=e.message,
-                argument_keys=sorted(kwargs.keys()),
-            )
-            raise _ProxyValidationError(
-                f"mcp_proxy: arguments to {upstream_tool_name!r} failed schema validation: "
-                f"{e.message}"
-            ) from e
+        if error is None:
+            return
+        _log.warning(
+            "mcp_proxy_schema_validation_failed",
+            module=self.name,
+            tool=upstream_tool_name,
+            validation_error=error.message,
+            argument_keys=sorted(kwargs.keys()),
+        )
+        keyword = error.validator if isinstance(error.validator, str) else "schema"
+        detail = f"the {keyword!r} check failed at {_describe_path(error.absolute_path)}"
+        if keyword == "required" and isinstance(error.validator_value, list):
+            instance = error.instance if isinstance(error.instance, dict) else {}
+            missing = [
+                n
+                for n in error.validator_value
+                if isinstance(n, str) and n not in instance and _SHOWABLE_PATH_RE.fullmatch(n)
+            ]
+            if missing:
+                detail += f" (missing: {', '.join(repr(n) for n in missing)})"
+        raise _ProxyValidationError(
+            f"mcp_proxy: arguments to {safe!r} failed schema validation: {detail}"
+        ) from None
 
     @staticmethod
     def _signature_from_schema(
@@ -1165,6 +1274,13 @@ class McpProxyModule(ToolModule):
         if safe_name and safe_name[0].isdigit():
             safe_name = f"tool_{safe_name}"
 
+        def _client_failure(exc: BaseException, generation: int) -> Exception:
+            """What to raise for a client exception that is not a transport or httpx error."""
+            unknown = module._outcome_unknown(generation, safe_name)
+            if unknown is not None:
+                return unknown
+            return UpstreamToolError(_exception_text(exc))
+
         async def proxy_call(**kwargs: Any) -> Any:
             if _rename:
                 kwargs = {_rename.get(k, k): v for k, v in kwargs.items()}
@@ -1184,9 +1300,11 @@ class McpProxyModule(ToolModule):
             try:
                 async with deadline:
                     result = await module._forward(upstream_tool_name, kwargs, used)
-            except TimeoutError:
+            except TimeoutError as exc:
                 if not deadline.expired():
-                    raise
+                    # The client's own timeout, not call_timeout: its text is the client's
+                    # or the upstream's, so it takes the same route as any client exception.
+                    raise _client_failure(exc, used[0]) from None
                 if module._command:
                     await module._retire_persistent(used[0])
                 _log.warning(
@@ -1218,10 +1336,7 @@ class McpProxyModule(ToolModule):
                 # errors keep audit's URL-free text.
                 if _is_reconnectable(exc) or _is_httpx_error(exc):
                     raise
-                unknown = module._outcome_unknown(used[0], safe_name)
-                if unknown is not None:
-                    raise unknown from None
-                raise UpstreamToolError(_exception_text(exc)) from None
+                raise _client_failure(exc, used[0]) from None
             if getattr(result, "is_error", False):
                 # raise_on_error=False on every call above: fastmcp's default raises
                 # ToolError(<upstream text>) here, which left proxy_call before @audited
