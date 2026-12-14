@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING
 
 from .audit import (
     SESSION_ID,
+    _redact_string,
     configure_audit,
     configure_logging,
     configure_value_redaction,
@@ -286,7 +287,9 @@ def _run_serve(args: argparse.Namespace) -> None:
 
     except Exception as e:
         ops.error("startup_failed", error=type(e).__name__, detail=str(e))
-        print(f"error: {e}", file=sys.stderr)
+        # Not str(e) raw: a Vault login failure carries the configured address, userinfo
+        # included, and the client's error text. The same redaction the ops line gets.
+        print(f"error: {_redact_string(str(e))}", file=sys.stderr)
         sys.exit(1)
 
 

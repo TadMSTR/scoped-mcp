@@ -1,0 +1,300 @@
+"""Redaction hardening: linear pattern passes, valid JSON after the record pass, and key
+names in any case style (scoped-mcp-hardening-2026-12 part 2, R1-R3)."""
+
+from __future__ import annotations
+
+import json
+import logging
+import pathlib
+import time
+
+import pytest
+import structlog
+
+from scoped_mcp.audit import (
+    _BEARER_RE,
+    _GH_PAT_RE,
+    _JWT_RE,
+    _LONG_HEX_RE,
+    _VAULT_TOKEN_RE,
+    _key_looks_sensitive,
+    _redact_string,
+    _sanitize_value,
+    audited,
+    configure_audit,
+    configure_logging,
+    configure_value_redaction,
+    get_ops_logger,
+)
+from scoped_mcp.identity import AgentContext
+
+_JWT = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhZ2VudCJ9.c2lnbmF0dXJlLXNpZ25hdHVyZQ"
+
+# ── R1: every pattern pass is linear ─────────────────────────────────────────
+
+# Run shapes that make a backtracking pattern rescan the rest of the run from every start.
+# Each is repeated to 200 KB. "-eyJ" is the reported one; the rest probe the same
+# start/fail structure against every other pattern, and against the JWT fix itself
+# (many segment starts, a valid token only at the very end, near-miss segment lengths).
+_HOSTILE_UNITS = [
+    "-eyJ",
+    "-eyJa",
+    "eyJ-",
+    "-eyJaaaaaaaaaaaa.",
+    "-eyJaaaaaaaaaaaa.aaaaaaaaaaaa.",
+    "aaaaaaaaaaaaa.",
+    "eyJaaaaaaaaa.aaaaaaaaa.",
+    "-",
+    "bearer ",
+    "Bearer \t-",
+    "bearer aaaaaaa ",
+    "abcdef0123-",
+    "ghp_",
+    "-ghp_aaaa",
+    "-hvs.",
+    "-s.",
+    " s.aaaaaaaaaa",
+    "a://b@",
+]
+
+
+@pytest.mark.parametrize("unit", _HOSTILE_UNITS)
+def test_pattern_passes_are_linear(unit: str) -> None:
+    hostile = unit * (200_000 // len(unit))
+    for pattern in (_JWT_RE, _BEARER_RE, _LONG_HEX_RE, _GH_PAT_RE, _VAULT_TOKEN_RE):
+        start = time.perf_counter()
+        pattern.sub("x", hostile)
+        elapsed = time.perf_counter() - start
+        assert elapsed < 0.5, f"{pattern.pattern!r} took {elapsed:.2f}s on {unit!r}"
+
+
+def test_hostile_run_ending_in_a_real_jwt_is_linear_and_redacted() -> None:
+    hostile = "-eyJ" * 50_000 + "." + _JWT.split(".", 1)[1]
+    start = time.perf_counter()
+    out = _redact_string(hostile)
+    assert time.perf_counter() - start < 0.5
+    assert "<redacted-jwt>" in out
+
+
+def test_redact_string_is_linear_on_the_reported_shape() -> None:
+    start = time.perf_counter()
+    _redact_string("-eyJ" * 50_000)
+    assert time.perf_counter() - start < 0.5
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (_JWT, "<redacted-jwt>"),
+        (f"Authorization: {_JWT}", "Authorization: <redacted-jwt>"),
+        (f"token={_JWT};", "token=<redacted-jwt>;"),
+        # After a hyphen, as the old \b allowed: a hyphenated prefix is kept.
+        (f"cache-{_JWT}", "cache-<redacted-jwt>"),
+        (f"a-b-{_JWT} tail", "a-b-<redacted-jwt> tail"),
+        (f"x.{_JWT}", "x.<redacted-jwt>"),
+        (f"({_JWT})", "(<redacted-jwt>)"),
+        (f"{_JWT} {_JWT}", "<redacted-jwt> <redacted-jwt>"),
+        # Not a token: glued to a word, or segments too short.
+        (f"abc{_JWT}", f"abc{_JWT}"),
+        ("eyJabc.defghijklmn.opqrstuvwx", "eyJabc.defghijklmn.opqrstuvwx"),
+    ],
+)
+def test_jwt_redaction_keeps_its_matches(text: str, expected: str) -> None:
+    assert _redact_string(text) == expected
+
+
+def test_jwt_in_a_later_segment_is_found_after_an_earlier_long_one() -> None:
+    """A run whose first segment is long but holds no token must not hide a token after it."""
+    text = "a" * 20 + "." + _JWT
+    assert _redact_string(text) == "a" * 20 + ".<redacted-jwt>"
+
+
+def test_truncated_argument_holds_no_unredacted_tail() -> None:
+    value = "x" * 490 + " " + _JWT
+    out = _sanitize_value(value)
+    assert "eyJhbGci" not in out
+    assert "c2lnbmF0" not in out
+
+
+# ── R2: a rendered audit line stays valid JSON ───────────────────────────────
+
+
+class _Module:
+    def __init__(self, agent_ctx: AgentContext) -> None:
+        self.agent_ctx = agent_ctx
+
+
+def _log_tool_call(agent_ctx: AgentContext, path: pathlib.Path, **kwargs: object) -> list[str]:
+    import asyncio
+
+    async def _tool(self: _Module, **kw: object) -> str:
+        return "ok"
+
+    _tool.__name__ = "probe_tool"
+    saved_structlog = structlog.get_config()
+    root = logging.getLogger()
+    saved_root_handlers = list(root.handlers)
+    audit_logger = logging.getLogger("audit")
+    before = {id(h) for h in audit_logger.handlers}
+    try:
+        configure_audit(log_args=True)
+        configure_logging(audit_log=str(path))
+        asyncio.run(audited("probe_module_probe_tool")(_tool)(_Module(agent_ctx), **kwargs))
+    finally:
+        structlog.configure(**saved_structlog)
+        root.handlers[:] = saved_root_handlers
+        for h in list(audit_logger.handlers):
+            if id(h) not in before:
+                audit_logger.removeHandler(h)
+                h.close()
+    return path.read_text().splitlines()
+
+
+@pytest.mark.parametrize("sep", ["\n", "\t", "\u00a0", "\r", "\u2028", "\x0b"])
+@pytest.mark.parametrize(
+    "template",
+    [
+        "see https://example.com/docs{sep}bob@example.com",
+        "see https://github.com/o/r{sep}@reviewer",
+        "https://h/a?b{sep}@x",
+        "https://h/a#frag{sep}@x",
+    ],
+)
+def test_every_audit_line_parses_after_redaction(
+    agent_ctx: AgentContext, tmp_path: pathlib.Path, template: str, sep: str
+) -> None:
+    body = template.format(sep=sep)
+    lines = _log_tool_call(agent_ctx, tmp_path / "audit.jsonl", title="t", body=body)
+    assert lines, "nothing was logged, so the test proves nothing"
+    records = [json.loads(line) for line in lines]
+    call = next(r for r in records if r.get("event") == "tool_call")
+    assert call["args"]["title"] == "t"
+    assert "body" in call["args"]
+
+
+@pytest.mark.parametrize("sep", ["\n", "\t", "\u00a0"])
+def test_userinfo_after_an_escaped_separator_is_still_redacted(
+    agent_ctx: AgentContext, tmp_path: pathlib.Path, sep: str
+) -> None:
+    body = f"first line{sep}https://u:p4ss-w0rd@h/x{sep}last"
+    lines = _log_tool_call(agent_ctx, tmp_path / "audit.jsonl", body=body)
+    text = "\n".join(lines)
+    assert "tool_call" in text
+    assert "p4ss-w0rd" not in text
+    for line in lines:
+        json.loads(line)
+
+
+def test_structlog_event_text_is_still_pattern_redacted(tmp_path: pathlib.Path) -> None:
+    """The event string is exempt from key redaction, not from the pattern and value passes."""
+    ops_log = tmp_path / "ops.jsonl"
+    saved_structlog = structlog.get_config()
+    root = logging.getLogger()
+    saved_root_handlers = list(root.handlers)
+    ops_logger = logging.getLogger("ops")
+    before = {id(h) for h in ops_logger.handlers}
+    try:
+        configure_logging(ops_log=str(ops_log))
+        get_ops_logger().info(f"leaked {_JWT} and https://u:p4ss-w0rd@h/x")
+    finally:
+        structlog.configure(**saved_structlog)
+        root.handlers[:] = saved_root_handlers
+        for h in list(ops_logger.handlers):
+            if id(h) not in before:
+                ops_logger.removeHandler(h)
+                h.close()
+    text = ops_log.read_text()
+    assert "leaked" in text
+    assert "eyJhbGci" not in text
+    assert "p4ss-w0rd" not in text
+    for line in text.splitlines():
+        json.loads(line)
+
+
+def test_unstructured_stdlib_record_still_gets_the_full_pass() -> None:
+    from scoped_mcp.audit import _redact_record
+
+    record = logging.LogRecord("x", logging.INFO, __file__, 1, f"plain {_JWT}", (), None)
+    _redact_record(record)
+    assert "<redacted-jwt>" in record.getMessage()
+
+
+def test_a_str_subclass_from_elsewhere_is_not_exempt() -> None:
+    """Only lines rendered by scoped-mcp's own processor chain skip the record pass."""
+    from scoped_mcp.audit import _redact_record
+
+    class _Other(str):
+        pass
+
+    record = logging.LogRecord("x", logging.INFO, __file__, 1, _Other(f"x {_JWT}"), (), None)
+    _redact_record(record)
+    assert "<redacted-jwt>" in record.getMessage()
+
+
+# ── R3: key names in any case style ──────────────────────────────────────────
+
+_SENSITIVE_NAMES = [
+    "X-Api-Key",
+    "x-api-key",
+    "accessToken",
+    "AccessToken",
+    "clientSecret",
+    "privateKey",
+    "authToken",
+    "Private-Token",
+    "passphrase",
+    "BORG_PASSPHRASE",
+    "FOO_PASSWD",
+    "FOO_APIKEY",
+    "apiKey",
+    "refreshToken",
+    "x.api.key",
+    "OAuthToken",
+    "HTTPAuthToken",
+    # still matched, as before
+    "api_token",
+    "DB_PASSWORD",
+    "token",
+    "Authorization",
+]
+
+_PLAIN_NAMES = [
+    "token_count",
+    "max_tokens",
+    "maxTokens",
+    "keyboard",
+    "monkey",
+    "passage",
+    "author",
+    "authorName",
+    "secretary",
+    "tokenizer",
+    "keys",
+    "title",
+    "body",
+]
+
+
+@pytest.mark.parametrize("name", _SENSITIVE_NAMES)
+def test_sensitive_names_match_in_any_case_style(name: str) -> None:
+    assert _key_looks_sensitive(name)
+
+
+@pytest.mark.parametrize("name", _PLAIN_NAMES)
+def test_plain_names_do_not_match(name: str) -> None:
+    assert not _key_looks_sensitive(name)
+
+
+def test_nested_header_style_key_is_redacted() -> None:
+    out = _sanitize_value({"headers": {"X-Api-Key": "plainvalue123", "Accept": "json"}})
+    assert out == {"headers": {"X-Api-Key": "<redacted>", "Accept": "json"}}
+
+
+def test_camel_case_argument_is_redacted() -> None:
+    assert _sanitize_value({"accessToken": "plainvalue123"}) == {"accessToken": "<redacted>"}
+
+
+@pytest.mark.parametrize("name", ["BORG_PASSPHRASE", "FOO_PASSWD", "FOO_APIKEY", "clientSecret"])
+def test_env_value_under_a_widened_name_is_redacted_by_value(name: str) -> None:
+    configure_value_redaction(environ={name: "shapeless-value-77"})
+    assert _redact_string("got shapeless-value-77 back") == f"got <redacted-value:{name}> back"

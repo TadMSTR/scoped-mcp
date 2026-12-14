@@ -324,3 +324,39 @@ def test_run_serve_passes_built_middleware_to_build_server(
     build.assert_called_once()
     assert build.call_args.kwargs["middleware"] is stack
     build.return_value.run.assert_called_once_with(transport="stdio")
+
+
+# ── the startup failure print is redacted (f75cd8fb20a5e0b4) ─────────────────
+
+
+def test_startup_failure_stderr_is_redacted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    """A Vault login failure names the configured address and the client's error text."""
+    from unittest.mock import patch
+
+    from scoped_mcp.exceptions import CredentialError
+
+    token = "hvs.CAESIJ" + "k" * 40
+    manifest = _write(tmp_path, _VALID_MANIFEST)
+    monkeypatch.setenv("AGENT_ID", "dev")
+    monkeypatch.setenv("AGENT_TYPE", "research")
+    args = argparse.Namespace(manifest=manifest, transport="stdio")
+    failure = CredentialError(
+        f"Vault authentication failed at 'https://vaultuser:s3cr3t-pw@vault:8200': "
+        f"permission denied for token {token}"
+    )
+    with (
+        patch("scoped_mcp.server.configure_logging"),
+        patch("scoped_mcp.server.build_server", side_effect=failure),
+        pytest.raises(SystemExit) as exc,
+    ):
+        from scoped_mcp.server import _run_serve
+
+        _run_serve(args)
+    assert exc.value.code == 1
+    err = capsys.readouterr().err
+    assert "Vault authentication failed" in err, "the failure was not printed at all"
+    assert "s3cr3t-pw" not in err
+    assert "vaultuser" not in err
+    assert token not in err

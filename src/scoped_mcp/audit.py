@@ -166,6 +166,9 @@ _SENSITIVE_SUFFIXES = (
     "_PWD",
     "_PASS",
     "_AUTH",
+    "_PASSPHRASE",
+    "_PASSWD",
+    "_APIKEY",
 )
 _SENSITIVE_KEYS = frozenset(
     {
@@ -175,6 +178,7 @@ _SENSITIVE_KEYS = frozenset(
         "bearer",
         "password",
         "passwd",
+        "passphrase",
         "token",
         "secret",
         "api_key",
@@ -197,10 +201,28 @@ _PRESERVE_KEYS = frozenset({"event", "logger", "level", "timestamp", "status"})
 # Pattern-based redaction — applied to every string value regardless of key name.
 # Keeps tokens out of logs when they appear embedded in error strings,
 # user-supplied URLs, free-form messages, etc.
-_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")
-_BEARER_RE = re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{8,}")
-_LONG_HEX_RE = re.compile(r"\b[A-Fa-f0-9]{32,}\b")
-_GH_PAT_RE = re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b")
+#
+# Every pattern here runs on untrusted text of any length (whole argument values before
+# truncation, every stdlib record and traceback), so each must be linear in it.
+#
+# A JWT starts at a run's start or after a hyphen, as the old ``\b`` allowed. Trying every
+# such start and failing at the missing ``.`` rescanned the rest of the run from each one
+# ("-eyJ" repeated: quadratic). Instead a match may only begin where a run of
+# ``[A-Za-z0-9_-]`` begins, and the lookahead checks the three-segment shape once per run
+# before anything else is tried. ``pre`` then walks the run's hyphenated words up to the
+# token, and is put back by the replacement. Possessive quantifiers never give back what a
+# segment consumed. A match keeps any trailing hyphens of the last segment, where ``\b``
+# would have backed off them: over-redaction by a few hyphens.
+_JWT_SEGMENT = r"[A-Za-z0-9_-]"
+_JWT_RE = re.compile(
+    rf"(?<!{_JWT_SEGMENT})"
+    rf"(?={_JWT_SEGMENT}{{13,}}+\.{_JWT_SEGMENT}{{10,}}+\.{_JWT_SEGMENT}{{10,}}+)"
+    r"(?P<pre>(?:[A-Za-z0-9_]*+-)*?)"
+    rf"eyJ{_JWT_SEGMENT}{{10,}}+\.{_JWT_SEGMENT}{{10,}}+\.{_JWT_SEGMENT}{{10,}}+"
+)
+_BEARER_RE = re.compile(r"(?i)\bbearer\s++[A-Za-z0-9._~+/=-]{8,}+")
+_LONG_HEX_RE = re.compile(r"\b[A-Fa-f0-9]{32,}+\b")
+_GH_PAT_RE = re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}+\b")
 # Vault service tokens (new hvs./hvb./hvr. format and legacy s./b./r. format).
 # Modern SSTs use base64url, which contains _ and -; \b cannot terminate before _, so
 # the modern arm has no trailing \b. The legacy arm covers all three legacy prefixes.
@@ -423,7 +445,7 @@ def _redact_string(s: str) -> str:
     """
     s = _redact_values(s)
     s = _redact_url_userinfo(s)
-    s = _JWT_RE.sub("<redacted-jwt>", s)
+    s = _JWT_RE.sub(r"\g<pre><redacted-jwt>", s)
     s = _BEARER_RE.sub("<redacted-bearer>", s)
     s = _GH_PAT_RE.sub("<redacted-gh-token>", s)
     s = _VAULT_TOKEN_RE.sub("<redacted-vault-token>", s)
@@ -431,12 +453,28 @@ def _redact_string(s: str) -> str:
     return s
 
 
+# camelCase word breaks: "accessToken" -> "access_Token", "OAuthToken" -> "O_Auth_Token".
+_CAMEL_BREAK_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+_KEY_SEPARATOR_RE = re.compile(r"[-.\s]+")
+
+
+def _normalise_key(key: str) -> str:
+    """``X-Api-Key``, ``x.api.key``, ``xApiKey`` and ``X_API_KEY`` all become ``X_API_KEY``."""
+    return _KEY_SEPARATOR_RE.sub("_", _CAMEL_BREAK_RE.sub("_", key)).upper()
+
+
 def _key_looks_sensitive(key: str) -> bool:
-    lower = key.lower()
-    upper = key.upper()
-    if lower in _SENSITIVE_KEYS:
+    """True for a key or variable name that names a secret, in any case style.
+
+    The name is normalised first (camelCase split, ``-``, ``.`` and spaces read as ``_``),
+    so header-style and camelCase names match the same rules as snake_case ones.
+    """
+    if key.lower() in _SENSITIVE_KEYS:
         return True
-    return any(upper.endswith(s) for s in _SENSITIVE_SUFFIXES)
+    normalised = _normalise_key(key)
+    if normalised.lower() in _SENSITIVE_KEYS:
+        return True
+    return normalised.endswith(_SENSITIVE_SUFFIXES)
 
 
 def _sanitize_value(value: Any, key: str = "") -> Any:
@@ -473,13 +511,41 @@ def _sanitize_processor(logger: Any, method: str, event_dict: dict[str, Any]) ->
     Applied to the whole event_dict, not just the ``args`` sub-mapping, so
     credential values leaking into ``error``, ``detail``, or any other key
     are still caught. ``event``/``level``/``logger``/``timestamp``/``status``
-    are preserved so they cannot be silently clobbered.
+    are exempt from key redaction and truncation, so they cannot be silently
+    clobbered, but still get the value and pattern passes. Top-level key names get
+    them too. After this, every string the renderer writes has been redacted, which
+    is what lets ``_redact_record`` leave the rendered line alone (``_RenderedLine``).
     """
     for k, v in list(event_dict.items()):
         if k in _PRESERVE_KEYS:
+            event_dict[k] = _redact_string(v) if isinstance(v, str) else _sanitize_value(v)
             continue
-        event_dict[k] = _sanitize_value(v, k)
+        value = _sanitize_value(v, k)
+        safe_key = _redact_string(k) if isinstance(k, str) else k
+        if safe_key != k:
+            del event_dict[k]
+        event_dict[safe_key] = value
     return event_dict
+
+
+class _RenderedLine(str):
+    """A log line rendered by ``configure_logging``'s structlog chain, all of whose values
+    ``_sanitize_processor`` has already redacted.
+
+    ``_redact_record`` does not run the pattern passes over such a line again. In the
+    rendered JSON a value's newline, tab or non-ASCII space is an escape sequence, not
+    whitespace, so a URL run read from the line continued past the value's closing quote,
+    and redacting it deleted the quote and the separator: the record was no longer JSON
+    (an agent could do that to its own ``tool_call`` line). Matched by exact type, so only
+    this module's renderer produces one.
+    """
+
+    __slots__ = ()
+
+
+def _mark_rendered(logger: Any, method: str, rendered: Any) -> Any:
+    """Last processor: tag the rendered line as already sanitised."""
+    return _RenderedLine(rendered) if type(rendered) is str else rendered
 
 
 # ── Logger configuration ─────────────────────────────────────────────────────
@@ -530,10 +596,15 @@ def _redact_record(record: logging.LogRecord) -> None:
 
     The raw ``exc_info`` is dropped once it has been formatted, because a handler such as
     Rich's rebuilds the traceback from it rather than using ``exc_text``.
+
+    A ``_RenderedLine`` (scoped-mcp's own structlog output, redacted value by value before
+    rendering) keeps its message as it is: a second pass over rendered JSON can break it.
     """
     try:
         args = record.args
-        if (
+        if type(record.msg) is _RenderedLine and not args:
+            pass  # values redacted before rendering; the line itself must stay JSON
+        elif (
             isinstance(record.msg, str)
             and isinstance(args, tuple)
             and all(isinstance(a, _PLAIN_ARG_TYPES) for a in args)
@@ -655,6 +726,7 @@ def configure_logging(audit_log: str | None = None, ops_log: str | None = None) 
             structlog.processors.TimeStamper(fmt="iso"),
             _sanitize_processor,
             structlog.processors.JSONRenderer(),
+            _mark_rendered,
         ],
         wrapper_class=structlog.stdlib.BoundLogger,
         context_class=dict,
