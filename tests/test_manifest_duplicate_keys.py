@@ -229,6 +229,46 @@ def test_anchored_merge_used_twice_is_not_a_duplicate(tmp_path: Path) -> None:
     assert "repeats key" not in str(exc.value)
 
 
+@pytest.mark.parametrize(
+    "doc",
+    [
+        # The anchor merges a key and overrides it, and is then merged again: PyYAML has
+        # already flattened it in place, so its node holds the key twice.
+        "agent_type: research\nmodules: {}\n"
+        "b: &b {k: 1, j: 1}\nm: &m {<<: *b, k: 2}\nx: {<<: *m}\n",
+        # The same, flattened by an inline merge before it is ever constructed.
+        "agent_type: research\nmodules: {}\n"
+        "b: &b {k: 1}\nx: {<<: &m {<<: *b, k: 2}}\ny: {<<: *m}\n",
+    ],
+    ids=["constructed-anchor", "inline-anchor"],
+)
+def test_merging_an_anchor_that_overrides_a_merged_key_is_not_a_duplicate(
+    tmp_path: Path, doc: str
+) -> None:
+    with pytest.raises(ManifestError) as exc:
+        load_manifest(_write(tmp_path, doc))
+    assert "repeats key" not in str(exc.value)
+
+
+def test_merged_anchors_load_as_safe_load_does() -> None:
+    import yaml
+
+    from scoped_mcp.manifest import _StrictSafeLoader
+
+    doc = (
+        "b: &b {k: 1, j: 1}\nm: &m {<<: *b, k: 2}\nx: {<<: *m}\n"
+        "y: {<<: &n {<<: *b, k: 3}}\nz: {<<: *n}\n"
+    )
+    # The strict loader only refuses; what it loads is exactly what safe_load gives.
+    assert yaml.load(doc, Loader=_StrictSafeLoader) == yaml.safe_load(doc)
+
+
+def test_duplicate_in_an_anchor_is_refused_even_when_merged_later(tmp_path: Path) -> None:
+    doc = "agent_type: research\nmodules: {}\nb: &b {k: 1, k: 2}\nx: {<<: *b}\n"
+    with pytest.raises(ManifestError, match="repeats key"):
+        load_manifest(_write(tmp_path, doc))
+
+
 def test_key_equal_to_a_substituted_value_is_not_shown(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -681,14 +681,21 @@ class _StrictSafeLoader(yaml.SafeLoader):
     explicit key overriding a merged one is what a merge is for. A mapping given inline
     as a merge value (``<<: {...}``, or a list of them) is checked too: PyYAML flattens
     it into the parent without constructing it on its own.
+
+    Each mapping node is checked once per load, before PyYAML first flattens it. A
+    flattened node holds a merged key and its override side by side with no merge tag
+    left, so checking it again (an anchor merged a second time) would refuse a valid file.
     """
 
-    def _refuse_duplicates(self, node: yaml.MappingNode, visited: set[int] | None = None) -> None:
-        # An alias can make a merge value refer back to a mapping being checked.
-        visited = set() if visited is None else visited
-        if id(node) in visited:
+    def __init__(self, stream: Any) -> None:
+        super().__init__(stream)
+        self._checked: set[int] = set()
+
+    def _refuse_duplicates(self, node: yaml.MappingNode) -> None:
+        # Also stops an alias that makes a merge value refer back to a mapping being checked.
+        if id(node) in self._checked:
             return
-        visited.add(id(node))
+        self._checked.add(id(node))
         seen: dict[Any, int] = {}
         for key_node, value_node in node.value:
             if key_node.tag == "tag:yaml.org,2002:merge":
@@ -697,7 +704,7 @@ class _StrictSafeLoader(yaml.SafeLoader):
                 )
                 for sub in merged:
                     if isinstance(sub, yaml.MappingNode):
-                        self._refuse_duplicates(sub, visited)
+                        self._refuse_duplicates(sub)
                 continue
             key = self.construct_object(key_node, deep=True)
             try:

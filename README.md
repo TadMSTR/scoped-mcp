@@ -322,7 +322,7 @@ argument_filters:
 # Optional: human-in-the-loop approval (requires state_backend.type: dragonfly)
 hitl:
   approval_required: ["filesystem_delete_*", "sqlite_execute"]
-  shadow: ["mcp_proxy.*"]    # log-only, return synthetic empty success
+  shadow: ["mcp_proxy_*"]    # log-only, return synthetic empty success
   timeout_seconds: 300
   notify:
     type: ntfy               # or: log (default), webhook, matrix

@@ -17,7 +17,7 @@ review of 1.23.0.
   `scoped-mcp validate`, naming the key and both lines. YAML kept the last one silently.
   Merge-key overrides (`<<: *anchor`) are not affected; a mapping written inline as a
   merge value is checked like any other. The error names the key only when it is a plain
-  name that shares no text with a substituted `${VAR}` value.
+  name that is not contained in, and does not contain, a substituted `${VAR}` value.
 - **`per_tool` rate limits use the most specific pattern.** An exact tool name beats any
   glob, and among globs the one with the most literal characters wins; manifest order only
   breaks a tie. Before, the first matching pattern applied, so a broad glob listed first

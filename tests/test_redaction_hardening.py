@@ -326,6 +326,19 @@ def test_hitl_approver_shows_a_bool_toggle() -> None:
     assert "plainvalue123" not in json.dumps(shown)
 
 
+# A numeric PIN under a secret-looking name stays hidden: only bool is exempt.
+@pytest.mark.parametrize("value", [482913, 4829.13])
+@pytest.mark.parametrize("name", ["apiKey", "PASSWORD"])
+def test_number_under_a_secret_looking_name_is_still_hidden(name: str, value: float) -> None:
+    from scoped_mcp.hitl_approver import _display_value
+
+    assert _key_looks_sensitive(name), "the name does not look sensitive: the test proves nothing"
+    assert _sanitize_value({name: value}) == {name: "<redacted>"}
+    shown = _display_value({name: value})
+    assert shown[name] != value
+    assert str(value) not in json.dumps(shown)
+
+
 # ── a credential-shaped top-level key is redacted through configure_logging ──
 
 
