@@ -125,6 +125,29 @@ def test_decode_cap_counts_a_lone_surrogate_without_raising() -> None:
     assert decode_candidates("\ud800 %41", ["url"]) == ["\ud800 %41", "\ud800 A"]
 
 
+def test_decode_cap_counts_decoded_bytes_not_replacement_text() -> None:
+    from scoped_mcp.contrib._decode import MAX_DECODED_BYTES, Unscannable, decode_candidates
+
+    # Invalid UTF-8 decodes to one U+FFFD (3 bytes) per byte. Charged as decoded bytes,
+    # binary under the cap scans; charged as text it would be over it.
+    under = MAX_DECODED_BYTES // 2 + 1
+    value = base64.b64encode(b"\xff" * under).decode()
+    assert len(decode_candidates(value, ["base64"])) == 2
+    over = base64.b64encode(b"\xff" * (MAX_DECODED_BYTES + 3)).decode()
+    with pytest.raises(Unscannable):
+        decode_candidates(over, ["base64"])
+
+
+def test_decode_cap_lets_prose_under_it_scan() -> None:
+    from scoped_mcp.contrib._decode import MAX_DECODED_BYTES, decode_candidates
+
+    # Every word of 8+ letters is a base64 run that decodes to mostly invalid bytes. The
+    # full stop keeps the whole value from also decoding as one run.
+    prose = "authentication configuration responsibilities. "
+    value = prose * (MAX_DECODED_BYTES * 9 // 10 // len(prose))
+    assert decode_candidates(value, ["base64"])[0] == value
+
+
 def test_unscannable_value_under_a_block_rule_blocks() -> None:
     from scoped_mcp.contrib import _decode
 

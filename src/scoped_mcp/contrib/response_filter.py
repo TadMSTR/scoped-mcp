@@ -56,8 +56,9 @@ from ._decode import Unscannable, decode_candidates
 logger = structlog.get_logger("audit")
 
 _REDACT_PLACEHOLDER = "[REDACTED]"
-# Text-typed blobs are primary content, not a speculative decode candidate, so they get a
-# larger cap. Above it the blob cannot be scanned and the response is blocked (audit R2-02).
+# Cap on a text-typed blob's decoded bytes. Above it the blob cannot be scanned and the
+# response is blocked (audit R2-02). The same size as _decode.MAX_DECODED_BYTES, which caps
+# the decode candidates of one value, all together, under a rule's ``decode`` steps.
 _MAX_TEXT_BLOB_BYTES = 4 * 1024 * 1024
 
 Action = Literal["block", "warn", "redact"]

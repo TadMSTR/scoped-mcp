@@ -30,7 +30,7 @@ review of 1.23.0.
   step and applies every step to every earlier decoding, so the order of `decode` entries
   no longer matters (a repeated step still adds a round). `urlsafe_base64` accepts `+` and
   `/` as before. A value whose
-  decodings exceed 4 MiB (counted in UTF-8 bytes) counts as a match (logged as `unscannable`) where an oversized
+  decodings exceed 4 MiB (decoded bytes) counts as a match (logged as `unscannable`) where an oversized
   decode used to be skipped. The 64 KiB decode cap is gone.
 - **mcp_proxy: an invalid `inputSchema` is refused at discovery.** A tool whose schema
   fails JSON Schema's own check is logged as `mcp_proxy_tool_refused` instead of failing

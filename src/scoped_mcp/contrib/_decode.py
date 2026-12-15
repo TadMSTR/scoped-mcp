@@ -14,9 +14,10 @@ Here:
   the decode;
 - one round runs per listed step, and each round applies every distinct step to every
   candidate from the round before, so their order in the list does not matter;
-- the total decoded text for one value is bounded by ``MAX_DECODED_BYTES``, counted in
-  UTF-8 bytes. Past it the value cannot be fully scanned and ``Unscannable`` is raised:
-  each filter fails closed on it (the rule's action applies), never open.
+- the total decoded output for one value is bounded by ``MAX_DECODED_BYTES``: a base64
+  decoding counts its decoded bytes, a url decoding its text in UTF-8 bytes. Past it the
+  value cannot be fully scanned and ``Unscannable`` is raised: each filter fails closed on
+  it (the rule's action applies), never open.
 
 Work is linear in the value: every pass is a regex scan with possessive runs, and each
 round's output is bounded by the cap.
@@ -62,8 +63,13 @@ class Unscannable(Exception):
     """The value's decodings exceed ``MAX_DECODED_BYTES``: it cannot be fully scanned."""
 
 
-def _decode_run(run: str, step: str) -> str | None:
-    """Decode one base64 run, tolerating missing or extra padding. None if it is not base64."""
+def _decode_run(run: str, step: str) -> tuple[str, int] | None:
+    """Decode one base64 run, tolerating missing or extra padding. None if it is not base64.
+
+    Returns the text and the decoded byte count. The count is what the cap is charged: the
+    text replaces each invalid byte with U+FFFD, 3 bytes in UTF-8, so measuring the text
+    would charge binary or prose decodings about twice their size.
+    """
     body = run.rstrip("=")
     if len(body) % 4 == 1:
         body = body[:-1]  # one stray character cannot be the end of a quantum
@@ -77,10 +83,14 @@ def _decode_run(run: str, step: str) -> str | None:
             raw = base64.b64decode(padded, validate=True)
     except (ValueError, binascii.Error):
         return None
-    return raw.decode("utf-8", errors="replace")
+    return raw.decode("utf-8", errors="replace"), len(raw)
 
 
-def _base64_outputs(value: str, step: str) -> Iterable[str]:
+def _joined(decoded: list[tuple[str, int]]) -> tuple[str, int]:
+    return "\n".join(d for d, _ in decoded), sum(n for _, n in decoded) + len(decoded) - 1
+
+
+def _base64_outputs(value: str, step: str) -> Iterable[tuple[str, int]]:
     run_re = _RUN[step]
     # The whole value, whitespace removed: the strict decode this filter always did, made
     # tolerant of wrapping and padding, and kept for values shorter than MIN_RUN.
@@ -92,7 +102,7 @@ def _base64_outputs(value: str, step: str) -> Iterable[str]:
     # Every run in the value as it stands: base64 after a prefix, inside prose or JSON.
     decoded = [d for m in run_re.finditer(value) if (d := _decode_run(m.group(), step))]
     if decoded:
-        yield "\n".join(decoded)
+        yield _joined(decoded)
     # Line-wrapped base64, its lines joined. Joining can glue the end of a prose line to
     # the first base64 line, which shifts the alignment, so every offset is tried.
     joined = _LINE_BREAK.sub("", value)
@@ -104,13 +114,17 @@ def _base64_outputs(value: str, step: str) -> Iterable[str]:
                 if len(m.group()) > offset and (d := _decode_run(m.group()[offset:], step))
             ]
             if decoded:
-                yield "\n".join(decoded)
+                yield _joined(decoded)
 
 
-def _step_outputs(value: str, step: str) -> Iterable[str]:
+def _step_outputs(value: str, step: str) -> Iterable[tuple[str, int]]:
+    """Each decoding of ``value`` under ``step``, with the bytes it is charged to the cap."""
     if step == "url":
         if "%" in value:
-            yield urllib.parse.unquote(value)
+            out = urllib.parse.unquote(value)
+            # Text, not a byte decode: UTF-8 bytes. surrogatepass: a raw value can carry
+            # lone surrogates.
+            yield out, len(out.encode("utf-8", "surrogatepass"))
         return
     yield from _base64_outputs(value, step)
 
@@ -137,12 +151,10 @@ def decode_candidates(value: str, steps: Iterable[str]) -> list[str]:
         produced: list[str] = []
         for candidate in frontier:
             for step in distinct:
-                for out in _step_outputs(candidate, step):
+                for out, size in _step_outputs(candidate, step):
                     if out in seen:
                         continue
-                    # UTF-8 bytes, not characters: a non-ASCII decoding is up to 4 bytes
-                    # a character. surrogatepass: a raw value can carry lone surrogates.
-                    total += len(out.encode("utf-8", "surrogatepass"))
+                    total += size
                     if total > MAX_DECODED_BYTES:
                         raise Unscannable
                     seen.add(out)
