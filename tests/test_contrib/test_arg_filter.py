@@ -178,10 +178,11 @@ async def test_decode_failure_falls_back_to_raw_match() -> None:
 
 
 @pytest.mark.asyncio
-async def test_oversized_base64_skips_decode_path() -> None:
-    """A base64 input that would decode to >64 KiB must not be decoded —
-    the raw text is still scanned, but decode is bypassed for size."""
-    big = base64.b64encode(b"X" * 100_000).decode()  # ~133 KB raw, ~100 KB decoded
+async def test_large_base64_is_decoded_and_oversized_fails_closed() -> None:
+    """Since 1.24.0 a 100 KB decode is scanned (the 64 KiB cap that skipped it is gone),
+    and a value whose decodings exceed the cap blocks instead of passing unscanned."""
+    from scoped_mcp.contrib import _decode
+
     mw = ArgumentFilterMiddleware(
         rules=[
             {
@@ -194,16 +195,13 @@ async def test_oversized_base64_skips_decode_path() -> None:
         ],
         agent_id="a1",
     )
-    # Pattern only matches in decoded form, but decode is skipped due to size.
-    # Raw base64 string contains no consecutive 'X' runs of length 50,
-    # so the call should NOT be blocked.
-    result = await mw(
-        agent_ctx=None,
-        tool_name="some_tool",
-        kwargs={"data": big},
-        call_next=_passthrough,
-    )
-    assert result == "OK"
+    big = base64.b64encode(b"X" * 100_000).decode()  # ~133 KB raw, ~100 KB decoded
+    with pytest.raises(ConfigError):
+        await mw(agent_ctx=None, tool_name="t", kwargs={"data": big}, call_next=_passthrough)
+
+    huge = base64.b64encode(b"Y" * (_decode.MAX_DECODED_BYTES + 1)).decode()
+    with pytest.raises(ConfigError):
+        await mw(agent_ctx=None, tool_name="t", kwargs={"data": huge}, call_next=_passthrough)
 
 
 # ── Block-before-warn ordering ───────────────────────────────────────────────
@@ -387,37 +385,17 @@ async def test_urlsafe_base64_decode_match() -> None:
         )
 
 
-@pytest.mark.asyncio
-async def test_standard_base64_does_not_decode_urlsafe_alphabet() -> None:
-    """Without urlsafe_base64 in decode chain, a URL-safe-encoded payload that
-    actually contains '-' or '_' is rejected by the standard b64decoder and
-    falls back to raw-only matching. Confirms the two alphabets are distinct."""
-    # Plaintext crafted so its url-safe b64 encoding contains '_' or '-'
-    # (which the standard alphabet rejects via validate=True).
-    payload = base64.urlsafe_b64encode(b"my-password?_leaked").decode().rstrip("=")
+def test_standard_base64_does_not_decode_urlsafe_alphabet() -> None:
+    """The two alphabets are distinct: a URL-safe payload containing '-' or '_' decodes
+    whole only under urlsafe_base64. (Its standard-alphabet runs may still decode in
+    part, which is more coverage, not less.)"""
+    from scoped_mcp.contrib._decode import decode_candidates
+
+    plaintext = "my-password?_leaked"
+    payload = base64.urlsafe_b64encode(plaintext.encode()).decode().rstrip("=")
     assert "_" in payload or "-" in payload  # sanity-check the test premise
-    mw = ArgumentFilterMiddleware(
-        rules=[
-            {
-                "name": "creds",
-                "pattern": "password",
-                "fields": ["*"],
-                "action": "block",
-                "decode": ["base64"],
-            }
-        ],
-        agent_id="a1",
-    )
-    # Standard b64 rejects the URL-safe alphabet → decode path skipped → raw
-    # scan only. The raw form does not contain the literal word 'password',
-    # so the call passes through.
-    result = await mw(
-        agent_ctx=None,
-        tool_name="some_tool",
-        kwargs={"jwt_body": payload},
-        call_next=_passthrough,
-    )
-    assert result == "OK"
+    assert plaintext not in decode_candidates(payload, ["base64"])
+    assert plaintext in decode_candidates(payload, ["urlsafe_base64"])
 
 
 # ── L3 regression: block error does not leak rule/field names (audit v0.9 L3)

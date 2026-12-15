@@ -267,7 +267,7 @@ def test_run_serve_refuses_non_loopback_bind(
     assert "non-loopback" in capsys.readouterr().err
 
 
-# ── _run_serve hands the built middleware stack to build_server (318452ad63ce99a7) ──
+# ── _run_serve hands the built middleware stack to build_server ──
 # A mutation run showed `middleware=middleware` -> `middleware=[]` survived the suite:
 # nothing checked that the stack _build_middleware returns (HITL included) reaches the
 # server. Dropping it would let gated tools run unapproved with every test green.
@@ -324,3 +324,40 @@ def test_run_serve_passes_built_middleware_to_build_server(
     build.assert_called_once()
     assert build.call_args.kwargs["middleware"] is stack
     build.return_value.run.assert_called_once_with(transport="stdio")
+
+
+# ── the startup failure print is redacted ─────────────────
+
+
+def test_startup_failure_stderr_is_redacted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    """A Vault login failure names the configured address and the client's error text."""
+    from unittest.mock import patch
+
+    from scoped_mcp.exceptions import CredentialError
+
+    token = "hvs.CAESIJ" + "k" * 40
+    manifest = _write(tmp_path, _VALID_MANIFEST)
+    monkeypatch.setenv("AGENT_ID", "dev")
+    monkeypatch.setenv("AGENT_TYPE", "research")
+    args = argparse.Namespace(manifest=manifest, transport="stdio")
+    password = "s3cr3t" + "-pw"
+    failure = CredentialError(
+        f"Vault authentication failed at 'https://vaultuser:{password}@vault:8200': "
+        f"permission denied for token {token}"
+    )
+    with (
+        patch("scoped_mcp.server.configure_logging"),
+        patch("scoped_mcp.server.build_server", side_effect=failure),
+        pytest.raises(SystemExit) as exc,
+    ):
+        from scoped_mcp.server import _run_serve
+
+        _run_serve(args)
+    assert exc.value.code == 1
+    err = capsys.readouterr().err
+    assert "Vault authentication failed" in err, "the failure was not printed at all"
+    assert password not in err
+    assert "vaultuser" not in err
+    assert token not in err

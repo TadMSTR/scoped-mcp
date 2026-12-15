@@ -158,13 +158,27 @@ def test_warn_matches_urlsafe_base64_content() -> None:
     assert rf.filter_response(encoded, "tool", "agent-1") == encoded
 
 
-def test_oversize_base64_candidate_is_skipped() -> None:
-    # A value whose decoded size would exceed the 64 KiB cap is skipped, not decoded.
+def test_base64_candidate_over_64k_is_scanned() -> None:
+    # Until 1.24.0 a decode over 64 KiB was skipped, and the value went out unscanned.
+    import base64
+
     rf = _make_filter(
-        [{"name": "d4", "pattern": "anything", "action": "warn", "decode": ["base64"]}]
+        [{"name": "d4", "pattern": "anything", "action": "redact", "decode": ["base64"]}]
     )
-    big = "A" * 90_000
-    assert rf.filter_response(big, "tool", "agent-1") == big
+    big = base64.b64encode(b"Z" * 90_000 + b"anything").decode()
+    assert rf.filter_response(big, "tool", "agent-1") == "[REDACTED]"
+
+
+def test_raw_and_encoded_matches_in_one_value_redact_the_whole_value() -> None:
+    # Substituting only the raw match would leave the encoded copy.
+    import base64
+
+    token = "ghp_" + "B" * 36
+    rf = _make_filter(
+        [{"name": "d6", "pattern": "ghp_[A-Za-z0-9]{36}", "action": "redact", "decode": ["base64"]}]
+    )
+    value = f"{token} and " + base64.b64encode(f"x {token}".encode()).decode()
+    assert rf.filter_response(value, "tool", "agent-1") == "[REDACTED]"
 
 
 def test_malformed_base64_candidate_is_skipped() -> None:

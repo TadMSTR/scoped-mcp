@@ -309,7 +309,7 @@ rate_limits:
   global: 60/minute           # all tools combined
   per_tool:
     filesystem_write_file: 10/minute
-    "mcp_proxy.*": 30/minute  # glob — all matched tools share one counter
+    "mcp_proxy_*": 30/minute  # glob — all matched tools share one counter
 
 # Optional: argument-value filtering
 argument_filters:
@@ -322,7 +322,7 @@ argument_filters:
 # Optional: human-in-the-loop approval (requires state_backend.type: dragonfly)
 hitl:
   approval_required: ["filesystem_delete_*", "sqlite_execute"]
-  shadow: ["mcp_proxy.*"]    # log-only, return synthetic empty success
+  shadow: ["mcp_proxy_*"]    # log-only, return synthetic empty success
   timeout_seconds: 300
   notify:
     type: ntfy               # or: log (default), webhook, matrix
@@ -603,6 +603,10 @@ be lists of strings, even when the key is present with no value, and `env` a map
 the schema. A tool whose `inputSchema` needs one is not registered: it is logged at startup
 as `mcp_proxy_tool_refused` and counted in `tool_inventory` (`refused_count`, with the names
 in `refused_tools` from `scoped_mcp_status`). Local refs (`#/$defs/...`) work as before.
+Since v1.24.0 a tool whose `inputSchema` is not a valid JSON Schema is refused the same way,
+instead of failing every call, and a failed validation tells the agent only which check
+failed and where (`the 'enum' check failed at 'mode'`). The only schema text it carries is,
+for a `required` failure, the missing property names, and only when they are identifiers.
 
 **Run and task attribution upstream** (v1.20.0) — `forward_identity: true` on an HTTP
 `mcp_proxy` block sends the upstream this call's `X-Forge-Run-Id`, `X-Forge-Task-Id` (each
@@ -881,7 +885,9 @@ guarantees. All are off by default; enable per-agent in the manifest:
 - **Rate limiting** (`rate_limits:`, v0.7) — sliding-window per-agent and
   per-tool limits with glob patterns. Backed by `InProcessBackend` (default)
   or `DragonflyBackend` (`[dragonfly]` extra) for cross-process state. Since v1.20.0 a
-  refusal carries `retry_after_seconds`, `limit_type` and the limit as written.
+  refusal carries `retry_after_seconds`, `limit_type` and the limit as written. Since
+  v1.24.0 a tool is limited by its most specific `per_tool` pattern, not the first one
+  listed.
 - **Vault-backed credentials** (`credentials.source: vault`, v0.8) — fetch
   credentials from HashiCorp Vault or OpenBao via AppRole; client token auto-renewed in
   the background, with opt-in self-heal re-auth, credential-health surfacing,
@@ -891,8 +897,10 @@ guarantees. All are off by default; enable per-agent in the manifest:
 - **mcp_proxy schema validation + argument filtering** (`argument_filters:`,
   v0.9) — proxied calls are validated against the upstream tool's
   `inputSchema` before forwarding; pattern-based argument filters can block
-  or alert on values, with optional base64/url decoding. See
-  `docs/threat-model.md` for the documented limits.
+  or alert on values, with optional base64/url decoding. Since v1.24.0 decoding finds
+  base64 inside a value (after a separated prefix, wrapped, unpadded), in any step order, and a
+  rule's `fields` match an `mcp_proxy` parameter by its upstream name too. See
+  `docs/manifest-schema.md` and `docs/threat-model.md` for the documented limits.
 - **Human-in-the-loop approval** (`hitl:`, v1.1) — operator-gated tool
   calls using a reject-then-wait design. When an agent calls an
   `approval_required` tool, the middleware rejects immediately with a
@@ -1075,7 +1083,10 @@ guarantees. All are off by default; enable per-agent in the manifest:
   - **`redact` with `decode`.** When only a decoded candidate matches (e.g. a
     base64-encoded credential), the whole value is replaced with `[REDACTED]`. Before
     v1.17.2 this case only logged `response_filter_redacted` and forwarded the value
-    unchanged.
+    unchanged. Since v1.24.0 a decode step also decodes base64 inside a string (after a
+    prefix, in prose or JSON text, line-wrapped or unpadded), and a value whose decodings
+    exceed 4 MiB is treated as a match (`response_filter_unscannable`) instead of being
+    forwarded unscanned.
   - **Known limits.** Dict keys and extra-field names are not scanned, only values.
     Forwarded binary blocks are capped by `content_limits.max_binary_bytes` (default
     10 MiB, v1.19.0), not screened. The cap is per block, so a result with N blocks can

@@ -39,6 +39,7 @@ from fastmcp import FastMCP
 
 from . import modules as modules_pkg
 from .audit import add_redaction_values, audited, get_ops_logger, screen_reported_text
+from .contrib.rate_limit import select_per_tool
 from .credentials import filter_vault_credentials, resolve_credentials
 from .exceptions import ManifestError
 from .identity import AgentContext
@@ -727,6 +728,12 @@ def _register_module_tools(
         wrapped = audited(audit_tool_name)(method)
         if middleware:
             wrapped = chain.wrap(audit_tool_name, wrapped, agent_ctx)
+            # Middleware that needs a tool's parameter names (the argument filter, for
+            # upstream names mcp_proxy rewrote) gets the unwrapped method.
+            for mw in middleware:
+                register = getattr(mw, "register_tool", None)
+                if callable(register):
+                    register(audit_tool_name, method)
         child.tool(name=method.__name__)(wrapped)
         ops.info("tool_registered", tool=audit_tool_name, mode=module_cfg.mode)
     return registered
@@ -1156,7 +1163,8 @@ def _warn_unmatched_patterns(manifest: Manifest, tool_names: list[str], ops: obj
                 )
 
     if manifest.rate_limits is not None:
-        for pattern in manifest.rate_limits.per_tool:
+        patterns = list(manifest.rate_limits.per_tool)
+        for pattern in patterns:
             if not any(fnmatch.fnmatch(t, pattern) for t in tool_names):
                 ops.warning(
                     "rate_limit_pattern_matches_no_tools",
@@ -1164,6 +1172,24 @@ def _warn_unmatched_patterns(manifest: Manifest, tool_names: list[str], ops: obj
                     pattern=pattern,
                     hint=naming_hint,
                 )
+        # A pattern that matches a tool but loses to a more specific one there does not
+        # limit that tool: say so, once per (pattern, winner) pair.
+        shadowed: dict[tuple[str, str], int] = {}
+        for tool in tool_names:
+            winner = select_per_tool(tool, patterns)
+            for pattern in patterns:
+                if pattern != winner and fnmatch.fnmatch(tool, pattern):
+                    key = (pattern, winner or "")
+                    shadowed[key] = shadowed.get(key, 0) + 1
+        for (pattern, winner), count in shadowed.items():
+            ops.warning(
+                "rate_limit_pattern_shadowed",
+                list="per_tool",
+                pattern=pattern,
+                by=winner,
+                tools=count,
+                hint="the most specific per_tool pattern is the one applied to a tool",
+            )
 
 
 def build_server(
@@ -1532,6 +1558,10 @@ def build_server(
     # so operators catch misconfigured approval_required/shadow/per_tool rules at
     # startup rather than discovering them after a security incident.
     _warn_unmatched_patterns(manifest, registered_tool_names, ops)
+    for mw in middleware or []:
+        warn_fields = getattr(mw, "warn_unmatched_fields", None)
+        if callable(warn_fields):
+            warn_fields(ops)
 
     ops.info("registry_complete", agent_id=agent_ctx.agent_id)
     return server

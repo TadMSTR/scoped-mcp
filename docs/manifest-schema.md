@@ -2,6 +2,12 @@
 
 Manifests are YAML or JSON files passed to scoped-mcp via `--manifest`.
 
+A key may appear only once in any mapping, at any depth. Since v1.24.0 a repeated key (two
+`hitl:` blocks, a module listed twice, a config key given twice) is refused at load and by
+`scoped-mcp validate`, which name the key and both lines. YAML itself would keep the last
+one silently, replacing the block a reviewer read. Merge keys (`<<: *anchor`) followed by an
+explicit override are not affected.
+
 ## Top-level fields
 
 | Field | Type | Required | Description |
@@ -275,6 +281,14 @@ and `limit_spec` (the spec as written in the manifest). A custom `StateBackend` 
 implements only `increment()` still works; its refusals simply carry no
 `retry_after_seconds` (implement `increment_detailed()` returning `IncrementResult` to add it).
 
+**Precedence (v1.24.0).** A tool is limited by its most specific matching `per_tool` pattern:
+an exact tool name beats any glob, and among globs the one with the most literal (non-wildcard)
+characters wins. Manifest order only breaks a tie. So `mcp_proxy_delete_file: 5/minute` applies
+to that tool even when `mcp_proxy_*: 100/minute` is listed first. Before v1.24.0 the first
+matching pattern in manifest order applied. scoped-mcp warns at startup
+(`rate_limit_pattern_shadowed`) for a pattern that matches a tool but loses to a more specific
+one there.
+
 > **Pattern grammar:** Tool names are always `{manifest_key}_{method}` (underscore-joined). Use `mcp_proxy_*`, not `mcp_proxy.*` — a dotted glob matches nothing. scoped-mcp warns at startup for any `per_tool` pattern that matches no registered tool.
 
 ## argument_filters
@@ -295,12 +309,33 @@ argument_filters:
 |-------|------|----------|-------------|
 | `name` | string | yes | Identifier used in audit log entries |
 | `pattern` | string | yes | Python regex; compiled at manifest load (malformed pattern = startup error) |
-| `fields` | list[str] | yes | Top-level argument names to inspect |
+| `fields` | list[str] | yes | Top-level argument names to inspect, as the upstream tool declares them or as scoped-mcp exposes them (see below) |
 | `action` | `"block"` or `"warn"` | yes | `block` returns an error to the agent; `warn` logs and continues |
-| `decode` | list[str] | no | Decode steps applied before matching: `base64`, `urlsafe_base64`, `url`. Capped at 64 KiB |
+| `decode` | list[str] | no | Decode steps applied before matching: `base64`, `urlsafe_base64`, `url`. See below |
 | `case_insensitive` | bool | no | Case-insensitive matching (default: false) |
 
-**Argument filters inspect top-level string arguments only — nested dicts/lists are not walked.** If a tool accepts a structured argument (e.g. `body: {...}`, `metadata: {...}`, `points: [...]`), patterns in `fields` will not match strings nested inside it. For deep inspection, write tool-specific rules targeting the exact top-level field that carries the sensitive data, or use HITL approval for tools with structured args. `response_filter` (which recurses into dicts and lists and, since v1.17.2, scans every string value on MCP content blocks and decodes text-typed blobs — dict keys excepted) is intentionally asymmetric — don't assume argument filters have equivalent depth. Block rules short-circuit on first match. The audit log records rule name, tool name, field name, and a `raw`/`decoded` label — never the matched value.
+**Argument filters inspect top-level string arguments only — nested dicts/lists are not walked.** If a tool accepts a structured argument (e.g. `body: {...}`, `metadata: {...}`, `points: [...]`), patterns in `fields` will not match strings nested inside it. For deep inspection, write tool-specific rules targeting the exact top-level field that carries the sensitive data, or use HITL approval for tools with structured args. `response_filter` (which recurses into dicts and lists and, since v1.17.2, scans every string value on MCP content blocks and decodes text-typed blobs — dict keys excepted) is intentionally asymmetric — don't assume argument filters have equivalent depth. Block rules short-circuit on first match. The audit log records rule name, tool name, field name, and a `raw`, `decoded` or `unscannable` label — never the matched value.
+
+**Decoding (v1.24.0).** The same decoder serves `argument_filters` and `response_filters`. A
+`base64` or `urlsafe_base64` step decodes the whole value (whitespace removed, padding
+repaired) and every run of the base64 alphabet inside it of 8 or more characters, so base64
+after a prefix (`v=...`, `config: ...`), inside prose or JSON text, unpadded or line-wrapped is
+decoded too. A run is decoded from its first character, so base64 glued to a letter or
+digit with no separator (`xQUtJQ...` on one line) decodes misaligned and is not caught;
+the same run wrapped across lines is, because a joined value is tried at every alignment.
+One round runs per listed step, and each round applies every distinct step to every
+decoding from the round before, so `[base64, url]` and `[url, base64]` are equivalent and
+listing a step twice (`[base64, base64]`) adds a round for base64 nested in base64.
+`urlsafe_base64` also accepts the standard alphabet's `+` and `/`. The decodings of one value are capped at 4 MiB in total. A
+value past the cap cannot be fully scanned and counts as a match: a `block` rule blocks it, a
+`redact` response rule replaces it, a `warn` rule warns. Before v1.24.0 only the whole value
+was decoded, strictly, in list order, and a decode over 64 KiB was skipped silently.
+
+**Field names (v1.24.0).** `mcp_proxy` exposes an upstream parameter whose name is not a
+Python identifier under a rewritten name (`file-path` becomes `file_path`, `from` becomes
+`from_`). A rule matches a parameter by either name. scoped-mcp warns at startup
+(`argument_filter_field_matches_no_parameter`) for a field that names no parameter of any
+registered tool: such a rule never inspects anything.
 
 ## hitl
 
@@ -400,7 +435,8 @@ scoped-mcp-approve --deny <approval_id>
 
 It recomputes the argument digest from the stored arguments and refuses on a mismatch,
 shows the arguments **untruncated and without pattern redaction** (a value under a
-secret-looking key becomes its length and a digest prefix), with control and non-ASCII
+secret-looking key becomes its length and a digest prefix, except a `true`/`false`
+value, which is shown), with control and non-ASCII
 characters escaped, reads the answer from `/dev/tty`, and refuses to run without a terminal.
 Its configuration — `~/.config/scoped-mcp/approver.yml` of the running account, resolved
 from the password database rather than `$HOME` — holds `state_url` and `private_key_path`.

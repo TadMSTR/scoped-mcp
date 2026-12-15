@@ -5,6 +5,74 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.24.0] — 2026-12-14
+
+Hardening of redaction, manifest loading, the argument,
+response and rate-limit filters and `mcp_proxy` schema validation errors, from a code
+review of 1.23.0.
+
+### Changed
+- **A manifest that repeats a key is refused.** A mapping with the same key twice, at any
+  depth (two `hitl:` blocks, a module listed twice), is refused at load and by
+  `scoped-mcp validate`, naming the key and both lines. YAML kept the last one silently.
+  Merge-key overrides (`<<: *anchor`) are not affected; a mapping written inline as a
+  merge value is checked like any other. The error names the key only when it is a plain
+  name that is not contained in, and does not contain, a substituted `${VAR}` value.
+  `rate_limits` with both `global` and `global_limit` (the same field) is refused too.
+- **`per_tool` rate limits use the most specific pattern.** An exact tool name beats any
+  glob, and among globs the one with the most literal characters wins; manifest order only
+  breaks a tie. Before, the first matching pattern applied, so a broad glob listed first
+  replaced a tighter limit on one tool. A shadowed pattern is logged at startup
+  (`rate_limit_pattern_shadowed`).
+- **Filter `decode` steps decode more, and fail closed.** One decoder now serves
+  `argument_filters` and `response_filters`. A base64 step also decodes base64 after a
+  prefix, inside prose or JSON text, unpadded or line-wrapped; one round runs per listed
+  step and applies every step to every earlier decoding, so the order of `decode` entries
+  no longer matters (a repeated step still adds a round). `urlsafe_base64` accepts `+` and
+  `/` as before. A value whose
+  decodings exceed 4 MiB (decoded bytes) counts as a match (logged as `unscannable`) where an oversized
+  decode used to be skipped. The 64 KiB decode cap is gone.
+- **mcp_proxy: an invalid `inputSchema` is refused at discovery.** A tool whose schema
+  fails JSON Schema's own check is logged as `mcp_proxy_tool_refused` instead of failing
+  every call. Validators are built once per schema.
+
+### Security
+- **Log redaction could stall a broker.** One token-shaped redaction pattern took time
+  quadratic in its input on some run shapes, and it runs on whole argument values and
+  every log record. Every pattern pass is now linear.
+- **An audit record could stop being valid JSON.** A second redaction pass over the
+  rendered line could alter its structure. Lines rendered by scoped-mcp are now redacted
+  value by value before rendering and left alone afterwards; event text still gets the
+  pattern and value passes.
+- **Key-based redaction missed camelCase and header-style names.** Names are normalised
+  first (camelCase split, `-` and `.` read as `_`), and `PASSPHRASE`, `PASSWD` and `APIKEY`
+  suffixes are added, as are glued `PASSWORD`/`PASSWD`/`REQUIREPASS` endings
+  (`PGPASSWORD`, `REDIS_REQUIREPASS`) and the exact keys `pass`, `requirepass` and
+  `masterauth`. This applies to audited arguments, the broker environment values
+  collected for redaction, and the values the HITL approver hides. Names ending in `Key`
+  (`sortKey`, say) are now redacted as `*_KEY` names already were. A `true`/`false` value
+  is never hidden, so the HITL approver still shows a toggle such as `skipAuth: true`.
+- **The startup error printed to stderr was not redacted.** It now gets the same redaction
+  as the ops log line.
+- **mcp_proxy: schema text reached the agent unfiltered.** A failed argument validation
+  quoted the upstream schema (`enum`, `const`, `pattern`, `not`) in the agent's error. The
+  error now names only the failing keyword and an identifier-only path, and goes through
+  `response_filters` like other upstream-derived text. So does a client `TimeoutError` that
+  `call_timeout` did not raise. The `mcp_proxy_schema_validation_failed` log line records
+  the keyword and path too, not the validator's message, which quoted the argument value.
+- **mcp_proxy: schema work was quadratic in embedded `$id` refs.** The remote-ref check at
+  discovery and the per-call validation are linear.
+- **Filter decode gaps.** See **Changed**: encoded text the filters skipped is decoded,
+  and a value too large to scan is no longer passed.
+- **Argument filter fields missed renamed `mcp_proxy` parameters.** A rule's `fields` now
+  match a parameter by its upstream name (`file-path`) as well as the name scoped-mcp
+  exposes (`file_path`). A field that names no registered parameter is logged at startup
+  (`argument_filter_field_matches_no_parameter`).
+
+### Fixed
+- **A response value with a raw and an encoded match** had only the raw match redacted
+  under a `redact` rule with `decode`. The whole value is now replaced.
+
 ## [1.23.0] — 2026-12-13
 
 Hardening of the `mcp_proxy` request path from a code review of
