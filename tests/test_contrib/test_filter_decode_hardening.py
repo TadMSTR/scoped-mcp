@@ -138,6 +138,16 @@ def test_decode_cap_counts_decoded_bytes_not_replacement_text() -> None:
         decode_candidates(over, ["base64"])
 
 
+def test_url_decode_cap_counts_decoded_bytes_not_replacement_text() -> None:
+    from scoped_mcp.contrib._decode import MAX_DECODED_BYTES, Unscannable, decode_candidates
+
+    # %FF is one invalid byte, decoded to one U+FFFD (3 bytes) of text.
+    under = "%FF" * (MAX_DECODED_BYTES // 2 + 1)
+    assert len(decode_candidates(under, ["url"])) == 2
+    with pytest.raises(Unscannable):
+        decode_candidates("%FF" * (MAX_DECODED_BYTES + 1), ["url"])
+
+
 def test_decode_cap_lets_prose_under_it_scan() -> None:
     from scoped_mcp.contrib._decode import MAX_DECODED_BYTES, decode_candidates
 

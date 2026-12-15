@@ -15,9 +15,9 @@ Here:
 - one round runs per listed step, and each round applies every distinct step to every
   candidate from the round before, so their order in the list does not matter;
 - the total decoded output for one value is bounded by ``MAX_DECODED_BYTES``: a base64
-  decoding counts its decoded bytes, a url decoding its text in UTF-8 bytes. Past it the
-  value cannot be fully scanned and ``Unscannable`` is raised: each filter fails closed on
-  it (the rule's action applies), never open.
+  or url decoding counts its decoded bytes, not its text. Past it the value cannot be
+  fully scanned and ``Unscannable`` is raised: each filter fails closed on it (the rule's
+  action applies), never open.
 
 Work is linear in the value: every pass is a regex scan with possessive runs, and each
 round's output is bounded by the cap.
@@ -121,10 +121,10 @@ def _step_outputs(value: str, step: str) -> Iterable[tuple[str, int]]:
     """Each decoding of ``value`` under ``step``, with the bytes it is charged to the cap."""
     if step == "url":
         if "%" in value:
-            out = urllib.parse.unquote(value)
-            # Text, not a byte decode: UTF-8 bytes. surrogatepass: a raw value can carry
-            # lone surrogates.
-            yield out, len(out.encode("utf-8", "surrogatepass"))
+            # Charged its decoded bytes, as base64 is: unquote also replaces invalid UTF-8
+            # with U+FFFD. surrogatepass: a raw value can carry lone surrogates.
+            raw = urllib.parse.unquote_to_bytes(value.encode("utf-8", "surrogatepass"))
+            yield urllib.parse.unquote(value), len(raw)
         return
     yield from _base64_outputs(value, step)
 
