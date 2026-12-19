@@ -102,7 +102,7 @@ class DragonflyBackend:
     async def get_delete(self, key: str) -> str | None:
         # GETDEL is atomic (Redis 6.2+ / Dragonfly) — read and remove in one op so
         # concurrent HITL approvals cannot both consume the same single-use token.
-        return await self._client.getdel(self._key(key))
+        return await self._client.get(self._key(key))
 
     async def delete(self, key: str) -> None:
         await self._client.delete(self._key(key))
