@@ -542,3 +542,34 @@ def test_build_middleware_passes_rate_limit_and_filter_config(monkeypatch) -> No
     assert rate._per_tool == {"filesystem_write_file": (20, 60, "20/minute")}
     assert isinstance(filt, ArgumentFilterMiddleware)
     assert [r.name for r in filt._rules] == ["no-secrets"]
+
+
+# ── _run_serve puts the manifest's ${VAR} values in the redaction set ──
+# Same fingerprint as #1698: `configure_value_redaction()` without the manifest's names
+# survived, so a value behind a name that does not look secret logged verbatim.
+
+
+def test_run_serve_redacts_values_behind_manifest_var_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import patch
+
+    from scoped_mcp import server as server_mod
+    from scoped_mcp.audit import _redact_string
+
+    secret = "hv-W3eR5tY7uI9oP1aS"  # gitleaks:allow
+    monkeypatch.setenv("UPSTREAM_HEADER_VALUE", secret)
+    monkeypatch.setenv("AGENT_ID", "dev")
+    monkeypatch.setenv("AGENT_TYPE", "research")
+    monkeypatch.delenv("OTEL_EXPORTER_OTLP_ENDPOINT", raising=False)
+    manifest = _write(
+        tmp_path,
+        _VALID_MANIFEST + "    audit:\n      agent_bus_comms_dir: ${UPSTREAM_HEADER_VALUE}\n",
+    )
+    with (
+        patch("scoped_mcp.server.configure_logging"),
+        patch("scoped_mcp.server.build_server"),
+        patch("scoped_mcp.server.signal.signal"),
+    ):
+        server_mod._run_serve(argparse.Namespace(manifest=manifest, transport="stdio"))
+    assert secret not in _redact_string(f"header {secret} sent")

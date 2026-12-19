@@ -29,7 +29,8 @@ plus two redaction and filter fixes. From a code review of 1.24.0.
   by-value redaction.
 
 ### Tests
-- The HTTP transport's bearer verifier reaching the server, checked end to end.
+- The HTTP transport's bearer verifier reaching the server, checked end to end, and the
+  values behind a manifest's `${VAR}` names joining the redaction set at startup.
 - HITL: the shadow-only configuration, the field mapping from the manifest, the
   arguments binding of a pre-approval under signing `off`, the summary the notifier and
   log lines receive, the approver's terminal confirmation, `hitl reject` through the CLI,
