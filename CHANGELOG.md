@@ -32,9 +32,10 @@ plus two redaction and filter fixes. From a code review of 1.24.0.
   by-value redaction.
 - **`scoped-mcp-approve` shows the structure under a secret-looking key.** A dict or list
   under such a key used to be hidden whole, so `auth: {"role": "admin", ...}` showed
-  only a digest of what was about to be signed. Its members are now shown one by one:
-  a dict's by their own keys, a list's under the list's key. Only scalar values under a
-  secret-looking name are hidden.
+  only a digest of what was about to be signed. Its structure is now shown, and every
+  scalar inside it stays hidden unless its own key is `role`, `type`, `scheme`, `mode`,
+  `username` or `user`, so `password: {"value": ...}` and `auth: {"basic": ...}` are
+  still hidden.
 
 ### Tests
 - The HTTP transport's bearer verifier reaching the server, checked end to end, and the

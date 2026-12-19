@@ -434,9 +434,11 @@ scoped-mcp-approve --deny <approval_id>
 ```
 
 It recomputes the argument digest from the stored arguments and refuses on a mismatch,
-shows the arguments **untruncated and without pattern redaction** (a value under a
+shows the arguments **untruncated and without pattern redaction** (a scalar under a
 secret-looking key becomes its length and a digest prefix, except a `true`/`false`
-value, which is shown), with control and non-ASCII
+value, which is shown; a dict or list under such a key is shown member by member, and
+every scalar inside it is hidden the same way unless its own key is `role`, `type`,
+`scheme`, `mode`, `username` or `user`), with control and non-ASCII
 characters escaped, reads the answer from `/dev/tty`, and refuses to run without a terminal.
 Its configuration — `~/.config/scoped-mcp/approver.yml` of the running account, resolved
 from the password database rather than `$HOME` — holds `state_url` and `private_key_path`.

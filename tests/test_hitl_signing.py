@@ -1011,6 +1011,41 @@ def test_render_hides_each_scalar_in_a_list_under_a_secret_looking_key(key: str)
     assert out.count("<hidden: ") == 2
 
 
+# A member of a container under a secret-looking key is hidden too, unless its own key
+# names something that is never a secret. Judging members only by their own keys put
+# `password: {"value": ...}` on the operator's screen in clear.
+@pytest.mark.parametrize(
+    ("arguments", "secret"),
+    [
+        ({"password": {"value": "pw-in-clear-1"}}, "pw-in-clear-1"),
+        ({"credentials": {"value": "cred-in-clear-2"}}, "cred-in-clear-2"),
+        ({"auth": {"basic": "dXNlcjpwYXNzMw=="}}, "dXNlcjpwYXNzMw=="),
+        ({"token": [{"v": "tok-in-clear-4"}]}, "tok-in-clear-4"),
+        ({"auth": {"username": "bob", "pass": "pass-in-clear-5"}}, "pass-in-clear-5"),
+        ({"auth": {"nested": {"deeper": "deep-in-clear-6"}}}, "deep-in-clear-6"),
+        ({"secret": {"pin": 482913}}, "482913"),
+    ],
+)
+def test_render_hides_a_member_under_a_secret_looking_ancestor(
+    arguments: dict, secret: str
+) -> None:
+    out = _render_args(arguments)
+    assert secret not in out
+    assert "<hidden: " in out
+
+
+@pytest.mark.parametrize("member", ["role", "type", "scheme", "mode", "username", "user", "Role"])
+def test_render_shows_a_non_secret_member_under_a_secret_looking_key(member: str) -> None:
+    out = _render_args({"auth": {member: "shown-value", "other": "hidden-value"}})
+    assert '"shown-value"' in out
+    assert "hidden-value" not in out
+
+
+def test_render_shows_a_non_secret_member_outside_any_secret_key() -> None:
+    out = _render_args({"options": {"value": "plain", "nested": {"x": "also-plain"}}})
+    assert '"plain"' in out and '"also-plain"' in out
+
+
 def test_render_still_hides_a_scalar_under_a_new_secret_looking_key() -> None:
     out = _render_args({"auth": "Basic dXNlcjpwYXNz", "credentials": "plain-credential"})
     assert "dXNlcjpwYXNz" not in out and "plain-credential" not in out

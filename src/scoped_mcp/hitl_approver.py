@@ -20,7 +20,8 @@ What it does on approve:
 3. Shows agent, tool and those arguments — nothing truncated or pattern-redacted,
    scalar values under secret-looking keys replaced by their length and a digest prefix
    (hidden, but still distinguishable; a dict or list under such a key is shown member
-   by member), and every control or non-ASCII character
+   by member, and every scalar below it is hidden too unless its own key is a
+   never-secret one such as ``role``), and every control or non-ASCII character
    escaped so the text cannot redraw the terminal — and asks ``Approve? [y/N]``.
 4. On ``y``: claims the pending record (atomically), signs the statement and
    writes it as the pre-approval token, valid for at most 120 s.
@@ -123,7 +124,12 @@ def _fingerprint(value: Any) -> str:
     return f"<hidden: {len(canonical)} chars, sha256 {digest}>"
 
 
-def _display_value(value: Any, key: str = "") -> Any:
+# Member keys shown in clear even under a secret-looking ancestor: what they hold says
+# what is being signed (``auth: {"role": "admin"}``) and is never itself a credential.
+_NEVER_SECRET_KEYS = frozenset({"role", "type", "scheme", "mode", "username", "user"})
+
+
+def _display_value(value: Any, key: str = "", under_secret: bool = False) -> Any:
     """What the operator reads before signing. It must show what is signed.
 
     Unlike the audit sanitiser, this never truncates and never pattern-redacts:
@@ -136,15 +142,19 @@ def _display_value(value: Any, key: str = "") -> Any:
     needs to read.
 
     A container under a secret-looking key is shown member by member, never hidden
-    whole: ``auth: {"role": "admin", "password": ...}`` shows the role and hides the
-    password. A dict's members are judged by their own keys; a list's members take the
-    list's key, so a list of tokens stays hidden item by item.
+    whole, so its structure stays readable. Every scalar below that key is hidden,
+    however deep, unless its own key is in ``_NEVER_SECRET_KEYS``:
+    ``auth: {"role": "admin", "basic": ...}`` shows the role and hides the rest, and
+    ``password: {"value": ...}`` hides the value. A list's members take the list's key.
     """
+    sensitive = bool(key) and _key_looks_sensitive(key)
     if isinstance(value, dict):
-        return {k: _display_value(v, k) for k, v in value.items()}
+        return {k: _display_value(v, k, under_secret or sensitive) for k, v in value.items()}
     if isinstance(value, list):
-        return [_display_value(v, key) for v in value]
-    if key and _key_looks_sensitive(key) and not isinstance(value, bool):
+        return [_display_value(v, key, under_secret) for v in value]
+    if isinstance(value, bool):
+        return value
+    if sensitive or (under_secret and key.lower() not in _NEVER_SECRET_KEYS):
         return _fingerprint(value)
     return value
 
