@@ -33,9 +33,10 @@ plus two redaction and filter fixes. From a code review of 1.24.0.
 - **`scoped-mcp-approve` shows the structure under a secret-looking key.** A dict or list
   under such a key used to be hidden whole, so `auth: {"role": "admin", ...}` showed
   only a digest of what was about to be signed. Its structure is now shown, and every
-  scalar inside it stays hidden unless its own key is `role`, `type`, `scheme`, `mode`,
-  `username` or `user`, so `password: {"value": ...}` and `auth: {"basic": ...}` are
-  still hidden.
+  scalar inside it stays hidden, except `true`/`false`, unless its own key is `role`,
+  `type`, `scheme`, `mode`, `username` or `user` (in any case) and its value is a string
+  of at most 64 letters, digits or `_.@-`. So `password: {"value": ...}`,
+  `auth: {"basic": ...}` and `auth: {"scheme": "Basic <b64>"}` are still hidden.
 
 ### Tests
 - The HTTP transport's bearer verifier reaching the server, checked end to end, and the

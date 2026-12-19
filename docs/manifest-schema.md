@@ -438,7 +438,8 @@ shows the arguments **untruncated and without pattern redaction** (a scalar unde
 secret-looking key becomes its length and a digest prefix, except a `true`/`false`
 value, which is shown; a dict or list under such a key is shown member by member, and
 every scalar inside it is hidden the same way unless its own key is `role`, `type`,
-`scheme`, `mode`, `username` or `user`), with control and non-ASCII
+`scheme`, `mode`, `username` or `user` and its value is a string of at most 64 letters,
+digits or `_.@-`), with control and non-ASCII
 characters escaped, reads the answer from `/dev/tty`, and refuses to run without a terminal.
 Its configuration — `~/.config/scoped-mcp/approver.yml` of the running account, resolved
 from the password database rather than `$HOME` — holds `state_url` and `private_key_path`.

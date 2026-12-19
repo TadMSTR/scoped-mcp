@@ -21,7 +21,8 @@ What it does on approve:
    scalar values under secret-looking keys replaced by their length and a digest prefix
    (hidden, but still distinguishable; a dict or list under such a key is shown member
    by member, and every scalar below it is hidden too unless its own key is a
-   never-secret one such as ``role``), and every control or non-ASCII character
+   plain one such as ``role`` and its value a short string with no space or colon),
+   and every control or non-ASCII character
    escaped so the text cannot redraw the terminal — and asks ``Approve? [y/N]``.
 4. On ``y``: claims the pending record (atomically), signs the statement and
    writes it as the pre-approval token, valid for at most 120 s.
@@ -124,9 +125,20 @@ def _fingerprint(value: Any) -> str:
     return f"<hidden: {len(canonical)} chars, sha256 {digest}>"
 
 
-# Member keys shown in clear even under a secret-looking ancestor: what they hold says
-# what is being signed (``auth: {"role": "admin"}``) and is never itself a credential.
+# Member keys whose value may be shown under a secret-looking ancestor: what they hold says
+# what is being signed (``auth: {"role": "admin"}``). The key alone doesn't make the value
+# safe to show (``scheme: "Basic <b64>"``, ``user: "name:password"``), so the value must also
+# be a short, token-free string: no space, no colon (``_PLAIN_MEMBER_VALUE``).
 _PLAIN_MEMBER_KEYS = frozenset({"role", "type", "scheme", "mode", "username", "user"})
+_PLAIN_MEMBER_VALUE = re.compile(r"[A-Za-z0-9_.@-]{1,64}")
+
+
+def _plain_member(key: str, value: Any) -> bool:
+    return (
+        key.lower() in _PLAIN_MEMBER_KEYS
+        and isinstance(value, str)
+        and _PLAIN_MEMBER_VALUE.fullmatch(value) is not None
+    )
 
 
 def _display_value(value: Any, key: str = "", under_secret: bool = False) -> Any:
@@ -143,8 +155,9 @@ def _display_value(value: Any, key: str = "", under_secret: bool = False) -> Any
 
     A container under a secret-looking key is shown member by member, never hidden
     whole, so its structure stays readable. Every scalar below that key is hidden,
-    however deep, unless its own key is in ``_PLAIN_MEMBER_KEYS``:
-    ``auth: {"role": "admin", "basic": ...}`` shows the role and hides the rest, and
+    however deep, unless its own key is in ``_PLAIN_MEMBER_KEYS`` and its value is a
+    short, token-free string: ``auth: {"role": "admin", "basic": ...}`` shows the role and
+    hides the rest, ``auth: {"scheme": "Basic <b64>"}`` hides the scheme's value, and
     ``password: {"value": ...}`` hides the value. A list's members take the list's key.
     """
     sensitive = bool(key) and _key_looks_sensitive(key)
@@ -154,7 +167,7 @@ def _display_value(value: Any, key: str = "", under_secret: bool = False) -> Any
         return [_display_value(v, key, under_secret) for v in value]
     if isinstance(value, bool):
         return value
-    if sensitive or (under_secret and key.lower() not in _PLAIN_MEMBER_KEYS):
+    if sensitive or (under_secret and not _plain_member(key, value)):
         return _fingerprint(value)
     return value
 

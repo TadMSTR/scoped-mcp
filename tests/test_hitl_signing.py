@@ -1024,6 +1024,13 @@ def test_render_hides_each_scalar_in_a_list_under_a_secret_looking_key(key: str)
         ({"auth": {"username": "bob", "pass": "pass-in-clear-5"}}, "pass-in-clear-5"),
         ({"auth": {"nested": {"deeper": "deep-in-clear-6"}}}, "deep-in-clear-6"),
         ({"secret": {"pin": 482913}}, "482913"),
+        # R2-01: a plain member key does not make a credential-shaped value safe to show.
+        ({"auth": {"scheme": "Basic dXNlcjpwYXNzNw=="}}, "dXNlcjpwYXNzNw=="),
+        ({"auth": {"type": "Bearer tok-in-clear-8"}}, "tok-in-clear-8"),
+        ({"auth": {"user": "name:pw-in-clear-9"}}, "pw-in-clear-9"),
+        ({"auth": {"user": ["ok", "name:pw-in-clear-10"]}}, "pw-in-clear-10"),
+        ({"auth": {"role": "x" * 65}}, "x" * 65),
+        ({"auth": {"mode": 4829131}}, "4829131"),
     ],
 )
 def test_render_hides_a_member_under_a_secret_looking_ancestor(
@@ -1039,6 +1046,12 @@ def test_render_shows_a_non_secret_member_under_a_secret_looking_key(member: str
     out = _render_args({"auth": {member: "shown-value", "other": "hidden-value"}})
     assert '"shown-value"' in out
     assert "hidden-value" not in out
+
+
+@pytest.mark.parametrize("value", ["admin", "basic", "bob", "bob@example.org", "read-only_v1.2"])
+def test_render_shows_a_short_token_free_plain_member_value(value: str) -> None:
+    out = _render_args({"auth": {"user": value}})
+    assert json.dumps(value) in out
 
 
 def test_render_shows_a_non_secret_member_outside_any_secret_key() -> None:
