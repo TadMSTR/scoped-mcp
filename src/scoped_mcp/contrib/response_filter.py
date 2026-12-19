@@ -56,7 +56,7 @@ from ._decode import Unscannable, decode_candidates
 logger = structlog.get_logger("audit")
 
 _REDACT_PLACEHOLDER = "[REDACTED]"
-# Cap on a text-typed blob's decoded bytes. Above it the blob cannot be scanned and the
+# Cap on a scanned blob's decoded bytes. Above it the blob cannot be scanned and the
 # response is blocked (audit R2-02). The same size as _decode.MAX_DECODED_BYTES, which caps
 # the decode candidates of one value, all together, under a rule's ``decode`` steps.
 _MAX_TEXT_BLOB_BYTES = 4 * 1024 * 1024
@@ -97,8 +97,10 @@ def _compile_rule(rule: dict[str, Any]) -> _CompiledRule:
 
 
 def _b64_decode_blob(value: str) -> str | None:
-    """Strictly decode a text-typed blob, or None if it is oversized or malformed."""
-    if (len(value) * 3) // 4 > _MAX_TEXT_BLOB_BYTES:
+    """Strictly decode a scanned blob, or None if it is oversized or malformed."""
+    # The longest padded base64 of _MAX_TEXT_BLOB_BYTES bytes. len*3//4 overshoots a
+    # padded value by up to 2 bytes, which refused a blob right at the cap.
+    if len(value) > 4 * -(-_MAX_TEXT_BLOB_BYTES // 3):
         return None
     try:
         decoded = base64.b64decode(value, validate=True)
@@ -199,11 +201,11 @@ _CONTENT_BLOCK_TYPES = (TextContent, ImageContent, AudioContent, ResourceLink, E
 
 # Blob types that are never scanned. Everything else is scanned as text, so an
 # unlisted type fails closed: YAML, TOML, shell, PEM, SQL and form-encoded blobs carry
-# credentials as readily as text/plain does.
+# credentials as readily as text/plain does. application/octet-stream is not listed: it
+# means "unknown", and it is the type a .env, key or credentials file is usually given.
 _BINARY_MIME_TOP = frozenset({"image", "audio", "video", "font"})
 _BINARY_MIME_EXACT = frozenset(
     {
-        "application/octet-stream",
         "application/zip",
         "application/pdf",
         "application/gzip",
@@ -243,7 +245,9 @@ def _scan_text_blob(
     tool_name: str,
     agent_id: str,
 ) -> None:
-    """Scan a text-typed base64 blob. Any ``block`` or ``redact`` match blocks the response.
+    """Scan a base64 blob whose type is not known binary.
+
+    Any ``block`` or ``redact`` match blocks the response.
 
     Redacting inside base64 is not meaningful, so ``redact`` escalates to ``block`` here.
     A blob that cannot be decoded (over ``_MAX_TEXT_BLOB_BYTES``, or malformed) blocks too.

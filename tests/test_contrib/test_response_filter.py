@@ -379,7 +379,6 @@ def test_clean_text_like_blob_still_passes_unchanged(mime: str) -> None:
         "audio/ogg",
         "video/mp4",
         "font/woff2",
-        "application/octet-stream",
         "application/zip",
         "application/pdf",
         "application/gzip",
@@ -390,6 +389,45 @@ def test_known_binary_blob_is_not_scanned(mime: str) -> None:
     rf = _make_filter([_R2_RULE])
     blob = _b64(f"token: {_R2_TOKEN}\n")
     assert rf.filter_response([_typed_blob(blob, mime)], "t", "agent-1")[0].resource.blob == blob
+
+
+@pytest.mark.parametrize(
+    "mime", ["application/octet-stream", "Application/Octet-Stream; charset=binary"]
+)
+def test_octet_stream_blob_is_scanned(mime: str) -> None:
+    """octet-stream means "unknown", not "binary": it is the type a .env, key or
+    credentials file is usually served as, so its blob is scanned."""
+    rf = _make_filter([_R2_RULE])
+    with pytest.raises(ConfigError, match="blocked by response filter policy"):
+        rf.filter_response([_typed_blob(_b64(f"GH_TOKEN={_R2_TOKEN}\n"), mime)], "t", "agent-1")
+
+
+def test_clean_octet_stream_blob_passes_unchanged() -> None:
+    rf = _make_filter([_R2_RULE])
+    blob = _b64("KEY=value\n")
+    out = rf.filter_response([_typed_blob(blob, "application/octet-stream")], "t", "agent-1")
+    assert out[0].resource.blob == blob
+
+
+def test_blob_at_exactly_the_cap_is_scanned_not_refused() -> None:
+    """A blob of exactly the cap's decoded bytes is scanned. The size pre-check used to
+    estimate len*3//4, which overshoots a padded blob by up to 2 bytes and refused it."""
+    from scoped_mcp.contrib.response_filter import _MAX_TEXT_BLOB_BYTES
+
+    blob = _b64("a" * _MAX_TEXT_BLOB_BYTES)
+    assert blob.endswith("=")
+    rf = _make_filter([_R2_RULE])
+    out = rf.filter_response([_typed_blob(blob, "text/plain")], "t", "agent-1")
+    assert out[0].resource.blob == blob
+
+
+def test_blob_one_byte_over_the_cap_is_blocked() -> None:
+    from scoped_mcp.contrib.response_filter import _MAX_TEXT_BLOB_BYTES
+
+    blob = _b64("a" * (_MAX_TEXT_BLOB_BYTES + 1))
+    rf = _make_filter([_R2_RULE])
+    with pytest.raises(ConfigError, match="blocked by response filter policy"):
+        rf.filter_response([_typed_blob(blob, "text/plain")], "t", "agent-1")
 
 
 def test_untyped_blob_is_scanned_as_text() -> None:

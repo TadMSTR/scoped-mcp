@@ -15,11 +15,14 @@ plus two redaction and filter fixes. From a code review of 1.24.0.
 - **Response blobs are scanned unless their type is known binary.** An embedded resource
   blob was scanned only when its type was text, JSON or XML, so a YAML, TOML, shell, PEM,
   SQL, NDJSON or form-encoded blob went to the agent unscanned, even under a `redact`
-  rule. Now only `image/*`, `audio/*`, `video/*`, `font/*`, `application/octet-stream`,
-  `application/zip`, `application/pdf` and `application/gzip` skip the scan; a `+json` or
-  `+xml` type (such as `image/svg+xml`) is text, and a blob with no type is scanned as
-  before. A matching blob blocks the response, as a `text/plain` one already did, and the
-  4 MiB decoded cap still fails closed.
+  rule. Now only `image/*`, `audio/*`, `video/*`, `font/*`, `application/zip`,
+  `application/pdf` and `application/gzip` skip the scan. `application/octet-stream` is
+  scanned too: it means "unknown", and it is the type a `.env`, key or credentials file is
+  usually given. A `+json` or `+xml` type (such as `image/svg+xml`) is text, and a blob
+  with no type is scanned as before. A matching blob blocks the response, as a
+  `text/plain` one already did, and the 4 MiB decoded cap still fails closed. A blob of
+  exactly 4 MiB is now scanned; the size pre-check overestimated a padded blob by up to
+  2 bytes and refused it.
 
 ### Security
 - **More credential key names are redacted.** Header-style names ending `Authorization`

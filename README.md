@@ -1073,12 +1073,14 @@ guarantees. All are off by default; enable per-agent in the manifest:
     entirely.
   - **What is never rewritten.** Image/audio `data` and resource `blob`s are taken out of
     the string pass, so a pattern can never corrupt base64.
-  - **Blobs** (v1.25.0: fail closed). An embedded blob is base64-decoded (4 MiB cap) and
-    checked unless its `mimeType` is a known binary type: `image/*`, `audio/*`,
-    `video/*`, `font/*`, `application/octet-stream`, `application/zip`,
-    `application/pdf` or `application/gzip`. Any other type, including YAML, TOML,
-    shell, PEM and types scoped-mcp has never heard of, is scanned, and so is a blob with
-    no type; a `+json`/`+xml` type (`image/svg+xml`) counts as text. A `block` *or*
+  - **Blobs** (v1.25.0: unknown types fail closed). An embedded blob is base64-decoded
+    (4 MiB cap) and checked unless its `mimeType` is a known binary type: `image/*`,
+    `audio/*`, `video/*`, `font/*`, `application/zip`, `application/pdf` or
+    `application/gzip`. Those types are exempt on the upstream's word: a blob labelled
+    with one is forwarded unscanned whatever it holds. Any other type, including
+    `application/octet-stream` (the usual type of a `.env`, key or credentials file),
+    YAML, TOML, shell, PEM and types scoped-mcp has never heard of, is scanned, and so is
+    a blob with no type; a `+json`/`+xml` type (`image/svg+xml`) counts as text. A `block` *or*
     `redact` match blocks the response, since redacting inside base64 means nothing. A
     scanned blob over the cap, or one that is not strict padded standard-alphabet base64,
     is blocked as `text-blob-unscannable` — read that as a format mismatch, not a
