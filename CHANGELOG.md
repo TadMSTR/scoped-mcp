@@ -5,6 +5,54 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.25.0] — 2026-12-19
+
+Tests for the HITL path and the server and registry wiring, where a one-line regression
+in an approval, authentication or redaction control would have passed the whole suite,
+plus two redaction and filter fixes. From a code review of 1.24.0.
+
+### Changed
+- **Response blobs are scanned unless their type is known binary.** An embedded resource
+  blob was scanned only when its type was text, JSON or XML, so a YAML, TOML, shell, PEM,
+  SQL, NDJSON or form-encoded blob went to the agent unscanned, even under a `redact`
+  rule. Now only `image/*`, `audio/*`, `video/*`, `font/*`, `application/zip`,
+  `application/pdf` and `application/gzip` skip the scan. `application/octet-stream` is
+  scanned too: it means "unknown", and it is the type a `.env`, key or credentials file is
+  usually given. A `+json` or `+xml` type (such as `image/svg+xml`) is text, and a blob
+  with no type is scanned as before. A matching blob blocks the response, as a
+  `text/plain` one already did, and the 4 MiB decoded cap still fails closed. A blob of
+  exactly 4 MiB is now scanned; the size pre-check overestimated a padded blob by up to
+  2 bytes and refused it.
+
+### Security
+- **More credential key names are redacted.** Header-style names ending `Authorization`
+  or `Cookie` (`Proxy-Authorization`, `Set-Cookie`) and the bare keys `auth`, `cookies`,
+  `credential` and `credentials` were logged verbatim in tool arguments, in the HITL
+  approval summary and on stderr. The same names now also select environment values for
+  by-value redaction.
+- **`scoped-mcp-approve` shows the structure under a secret-looking key.** A dict or list
+  under such a key used to be hidden whole, so `auth: {"role": "admin", ...}` showed
+  only a digest of what was about to be signed. Its structure is now shown, and every
+  scalar inside it stays hidden, except `true`/`false`, unless its own key is `role`,
+  `type`, `scheme`, `mode`, `username` or `user` (in any case) and its value is a string
+  of at most 64 letters, digits or `_.@-`. So `password: {"value": ...}`,
+  `auth: {"basic": ...}` and `auth: {"scheme": "Basic <b64>"}` are still hidden.
+
+### Tests
+- The HTTP transport's bearer verifier reaching the server, checked end to end, and the
+  values behind a manifest's `${VAR}` names joining the redaction set at startup.
+- HITL: the shadow-only configuration, the field mapping from the manifest, the
+  arguments binding of a pre-approval under signing `off`, the summary the notifier and
+  log lines receive, the approver's terminal confirmation, `hitl reject` through the CLI,
+  and `signing.mode: enforce` reaching the HTTP approve route.
+- The registry: per-module Vault keys, the Vault renewal and health callback in the
+  module lifespan, and module credentials joining the redaction set rather than
+  replacing it.
+- The OTel tracer provider installed with span redaction, rate-limit and argument-filter
+  config reaching their middleware, tool parameter types surviving the middleware wrapper,
+  and the Dragonfly backend's single-use read.
+- Two argument-filter log tests that could not fail now read structlog's output.
+
 ## [1.24.0] — 2026-12-14
 
 Hardening of redaction, manifest loading, the argument,

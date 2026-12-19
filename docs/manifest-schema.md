@@ -314,7 +314,7 @@ argument_filters:
 | `decode` | list[str] | no | Decode steps applied before matching: `base64`, `urlsafe_base64`, `url`. See below |
 | `case_insensitive` | bool | no | Case-insensitive matching (default: false) |
 
-**Argument filters inspect top-level string arguments only — nested dicts/lists are not walked.** If a tool accepts a structured argument (e.g. `body: {...}`, `metadata: {...}`, `points: [...]`), patterns in `fields` will not match strings nested inside it. For deep inspection, write tool-specific rules targeting the exact top-level field that carries the sensitive data, or use HITL approval for tools with structured args. `response_filter` (which recurses into dicts and lists and, since v1.17.2, scans every string value on MCP content blocks and decodes text-typed blobs — dict keys excepted) is intentionally asymmetric — don't assume argument filters have equivalent depth. Block rules short-circuit on first match. The audit log records rule name, tool name, field name, and a `raw`, `decoded` or `unscannable` label — never the matched value.
+**Argument filters inspect top-level string arguments only — nested dicts/lists are not walked.** If a tool accepts a structured argument (e.g. `body: {...}`, `metadata: {...}`, `points: [...]`), patterns in `fields` will not match strings nested inside it. For deep inspection, write tool-specific rules targeting the exact top-level field that carries the sensitive data, or use HITL approval for tools with structured args. `response_filter` (which recurses into dicts and lists and, since v1.17.2, scans every string value on MCP content blocks and decodes every blob not of a known binary type — dict keys excepted) is intentionally asymmetric — don't assume argument filters have equivalent depth. Block rules short-circuit on first match. The audit log records rule name, tool name, field name, and a `raw`, `decoded` or `unscannable` label — never the matched value.
 
 **Decoding (v1.24.0).** The same decoder serves `argument_filters` and `response_filters`. A
 `base64` or `urlsafe_base64` step decodes the whole value (whitespace removed, padding
@@ -434,9 +434,12 @@ scoped-mcp-approve --deny <approval_id>
 ```
 
 It recomputes the argument digest from the stored arguments and refuses on a mismatch,
-shows the arguments **untruncated and without pattern redaction** (a value under a
+shows the arguments **untruncated and without pattern redaction** (a scalar under a
 secret-looking key becomes its length and a digest prefix, except a `true`/`false`
-value, which is shown), with control and non-ASCII
+value, which is shown; a dict or list under such a key is shown member by member, and
+every scalar inside it is hidden the same way unless its own key is `role`, `type`,
+`scheme`, `mode`, `username` or `user` and its value is a string of at most 64 letters,
+digits or `_.@-`), with control and non-ASCII
 characters escaped, reads the answer from `/dev/tty`, and refuses to run without a terminal.
 Its configuration — `~/.config/scoped-mcp/approver.yml` of the running account, resolved
 from the password database rather than `$HOME` — holds `state_url` and `private_key_path`.

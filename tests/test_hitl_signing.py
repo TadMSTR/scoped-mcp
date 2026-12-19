@@ -929,3 +929,136 @@ async def test_approver_refusal_leaves_the_marker_undecided(key):
     )
     assert rc == hitl_approver.EXIT_REFUSED
     assert set(json.loads(redis.store[f"scoped-mcp:{AGENT}:hitl:issued:{aid}"])) == {"expires_at"}
+
+
+# ── the real _tty_confirm: only an explicit yes signs ────────────────────────
+# Every run() test injected confirm=lambda. `not in ("n", "no")` survived, so Enter at
+# "Approve? [y/N]" would have signed.
+
+
+@pytest.mark.parametrize("answer", ["y\n", "yes\n", " Y \n", "YES\n"])
+def test_tty_confirm_approves_only_an_explicit_yes(monkeypatch, capsys, answer: str) -> None:
+    import io
+
+    from scoped_mcp import hitl_approver
+
+    monkeypatch.setattr(hitl_approver, "open", lambda *a, **k: io.StringIO(answer), raising=False)
+    assert hitl_approver._tty_confirm("Approve? [y/N] ") is True
+    assert "Approve? [y/N] " in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("answer", ["\n", "n\n", "no\n", "yess\n", "ye\n", "", "maybe\n"])
+def test_tty_confirm_refuses_anything_else(monkeypatch, answer: str) -> None:
+    import io
+
+    from scoped_mcp import hitl_approver
+
+    monkeypatch.setattr(hitl_approver, "open", lambda *a, **k: io.StringIO(answer), raising=False)
+    assert hitl_approver._tty_confirm("Approve? [y/N] ") is False
+
+
+def test_tty_confirm_refuses_when_the_tty_cannot_open(monkeypatch) -> None:
+    from scoped_mcp import hitl_approver
+
+    def _no_tty(*a, **k):
+        raise OSError("no controlling terminal")
+
+    monkeypatch.setattr(hitl_approver, "open", _no_tty, raising=False)
+    assert hitl_approver._tty_confirm("Approve? [y/N] ") is False
+
+
+def test_tty_confirm_reads_the_controlling_terminal(monkeypatch) -> None:
+    import io
+
+    from scoped_mcp import hitl_approver
+
+    opened: list = []
+
+    def _open(path, *a, **k):
+        opened.append(path)
+        return io.StringIO("y\n")
+
+    monkeypatch.setattr(hitl_approver, "open", _open, raising=False)
+    hitl_approver._tty_confirm("? ")
+    assert opened == ["/dev/tty"]
+
+
+# ── the approver shows the structure under a secret-looking key ──────────────
+# 1.25.0 adds `auth` and `credentials` to the secret-looking names, and those often hold
+# a dict. Hiding the whole dict would hide what is signed (`role: admin`) behind one
+# digest. A container under such a key is shown member by member; only a scalar under a
+# secret-looking name is hidden, and a list inherits its parent's name.
+
+
+def _render_args(arguments: dict) -> str:
+    rec = {"agent_id": AGENT, "tool": TOOL, "approval_id": "a.b", "arguments": arguments}
+    return hitl_approver.render_request(rec)
+
+
+@pytest.mark.parametrize("key", ["auth", "credentials", "token", "Proxy-Authorization"])
+def test_render_shows_a_dict_under_a_secret_looking_key_member_by_member(key: str) -> None:
+    out = _render_args({key: {"role": "admin", "password": "hunter2-hidden", "verify": False}})
+    assert '"role": "admin"' in out
+    assert '"verify": false' in out
+    assert "hunter2-hidden" not in out
+    assert "<hidden: " in out
+
+
+@pytest.mark.parametrize("key", ["auth", "credentials", "apiKey"])
+def test_render_hides_each_scalar_in_a_list_under_a_secret_looking_key(key: str) -> None:
+    out = _render_args({key: ["first-secret-value", "second-secret-value"]})
+    assert "first-secret-value" not in out and "second-secret-value" not in out
+    assert out.count("<hidden: ") == 2
+
+
+# A member of a container under a secret-looking key is hidden too, unless its own key
+# names something that is never a secret. Judging members only by their own keys put
+# `password: {"value": ...}` on the operator's screen in clear.
+@pytest.mark.parametrize(
+    ("arguments", "secret"),
+    [
+        ({"password": {"value": "pw-in-clear-1"}}, "pw-in-clear-1"),
+        ({"credentials": {"value": "cred-in-clear-2"}}, "cred-in-clear-2"),
+        ({"auth": {"basic": "dXNlcjpwYXNzMw=="}}, "dXNlcjpwYXNzMw=="),
+        ({"token": [{"v": "tok-in-clear-4"}]}, "tok-in-clear-4"),
+        ({"auth": {"username": "bob", "pass": "pass-in-clear-5"}}, "pass-in-clear-5"),
+        ({"auth": {"nested": {"deeper": "deep-in-clear-6"}}}, "deep-in-clear-6"),
+        ({"secret": {"pin": 482913}}, "482913"),
+        # R2-01: a plain member key does not make a credential-shaped value safe to show.
+        ({"auth": {"scheme": "Basic dXNlcjpwYXNzNw=="}}, "dXNlcjpwYXNzNw=="),
+        ({"auth": {"type": "Bearer tok-in-clear-8"}}, "tok-in-clear-8"),
+        ({"auth": {"user": "name:pw-in-clear-9"}}, "pw-in-clear-9"),
+        ({"auth": {"user": ["ok", "name:pw-in-clear-10"]}}, "pw-in-clear-10"),
+        ({"auth": {"role": "x" * 65}}, "x" * 65),
+        ({"auth": {"mode": 4829131}}, "4829131"),
+    ],
+)
+def test_render_hides_a_member_under_a_secret_looking_ancestor(
+    arguments: dict, secret: str
+) -> None:
+    out = _render_args(arguments)
+    assert secret not in out
+    assert "<hidden: " in out
+
+
+@pytest.mark.parametrize("member", ["role", "type", "scheme", "mode", "username", "user", "Role"])
+def test_render_shows_a_non_secret_member_under_a_secret_looking_key(member: str) -> None:
+    out = _render_args({"auth": {member: "shown-value", "other": "hidden-value"}})
+    assert '"shown-value"' in out
+    assert "hidden-value" not in out
+
+
+@pytest.mark.parametrize("value", ["admin", "basic", "bob", "bob@example.org", "read-only_v1.2"])
+def test_render_shows_a_short_token_free_plain_member_value(value: str) -> None:
+    out = _render_args({"auth": {"user": value}})
+    assert json.dumps(value) in out
+
+
+def test_render_shows_a_non_secret_member_outside_any_secret_key() -> None:
+    out = _render_args({"options": {"value": "plain", "nested": {"x": "also-plain"}}})
+    assert '"plain"' in out and '"also-plain"' in out
+
+
+def test_render_still_hides_a_scalar_under_a_new_secret_looking_key() -> None:
+    out = _render_args({"auth": "Basic dXNlcjpwYXNz", "credentials": "plain-credential"})
+    assert "dXNlcjpwYXNz" not in out and "plain-credential" not in out

@@ -1186,3 +1186,143 @@ async def test_attribution_failure_does_not_block_the_reject(monkeypatch) -> Non
     mw = _make_middleware(InProcessBackend(), approval_required=["some_tool"], agent_id="a1")
     with pytest.raises(HitlRejectedError):
         await mw(agent_ctx=None, tool_name="some_tool", kwargs={}, call_next=_passthrough)
+
+
+# ── signing off: a token for args A never approves args B ────────────────────
+# Every retry test built the token with the middleware's own helper, so truncating the
+# args hash to 1 hex char survived. Each B differs from A in one field; at 1 hex char at
+# least one of them shares A's bucket (checked below), so a short hash cannot pass.
+
+_ARGS_A = {"command": "ls", "cwd": "/srv"}
+_ARGS_B = [{"command": f"rm -rf /srv/{i}", "cwd": "/srv"} for i in range(48)]
+
+
+def test_args_b_set_would_collide_with_a_under_a_one_char_hash() -> None:
+    """Guards the next test's premise: some B shares A's first hex digit."""
+    from scoped_mcp.hitl import _canonical_args_digest
+
+    a = _canonical_args_digest(_ARGS_A)[:1]
+    assert any(_canonical_args_digest(b)[:1] == a for b in _ARGS_B)
+
+
+@pytest.mark.asyncio
+async def test_signing_off_token_for_args_a_refuses_args_b() -> None:
+    for args_b in _ARGS_B:
+        state = InProcessBackend()
+        notifier = _RecordingNotifier()
+        mw = _make_middleware(state, notifier, approval_required=["system_run"])
+        with pytest.raises(HitlRejectedError):
+            await mw(
+                agent_ctx=None, tool_name="system_run", kwargs=dict(_ARGS_A), call_next=_passthrough
+            )
+        # Approve A the way the operator CLI does: from the args_hash in the record.
+        approval_id = notifier.calls[0]["approval_id"]
+        record = json.loads(await state.get(f"hitl:{approval_id}"))
+        pre_key = _preapproval_key("system_run", record["args_hash"])
+        await state.set_with_ttl(pre_key, "approved", PREAPPROVAL_TTL_SECONDS)
+
+        upstream = AsyncMock(side_effect=AssertionError("args B ran on A's approval"))
+        with pytest.raises(HitlRejectedError):
+            await mw(agent_ctx=None, tool_name="system_run", kwargs=args_b, call_next=upstream)
+        upstream.assert_not_called()
+        assert len(notifier.calls) == 2, "B must raise a new approval request"
+        # A's token is still there, unconsumed, for A.
+        assert (
+            await mw(
+                agent_ctx=None, tool_name="system_run", kwargs=dict(_ARGS_A), call_next=_passthrough
+            )
+            == "EXECUTED"
+        )
+
+
+# ── what the operator channel and the HITL log lines receive ─────────────────
+# No test read notifier.calls[0]["arguments_summary"]: passing raw kwargs to the
+# notifier (ntfy, webhook, Matrix) survived. Both log call sites carry it too.
+
+_CRED_SHAPED = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+_HEX32 = "0123456789abcdef0123456789abcdef"
+
+
+def _gated_kwargs() -> dict[str, Any]:
+    return {"api_token": _CRED_SHAPED, "note": f"session {_HEX32}", "path": "/srv/x"}
+
+
+@pytest.mark.asyncio
+async def test_notifier_and_pending_log_receive_the_redacted_summary() -> None:
+    import structlog
+
+    state = InProcessBackend()
+    notifier = _RecordingNotifier()
+    mw = _make_middleware(state, notifier, approval_required=["gated_tool"])
+    kwargs = _gated_kwargs()
+    with structlog.testing.capture_logs() as logs, pytest.raises(HitlRejectedError):
+        await mw(agent_ctx=None, tool_name="gated_tool", kwargs=kwargs, call_next=_passthrough)
+
+    expected = _build_arguments_summary(_gated_kwargs())
+    sent = notifier.calls[0]["arguments_summary"]
+    assert sent == expected
+    assert _CRED_SHAPED not in json.dumps(sent)
+    assert _HEX32 not in json.dumps(sent)
+
+    pending = [e for e in logs if e["event"] == "hitl_approval_pending"]
+    assert len(pending) == 1
+    assert pending[0]["arguments_summary"] == expected
+    assert _CRED_SHAPED not in json.dumps(pending[0], default=str)
+
+
+@pytest.mark.asyncio
+async def test_shadow_log_receives_the_redacted_summary() -> None:
+    import structlog
+
+    mw = _make_middleware(InProcessBackend(), approval_required=[], shadow=["gated_*"])
+    with structlog.testing.capture_logs() as logs:
+        await mw(
+            agent_ctx=None, tool_name="gated_tool", kwargs=_gated_kwargs(), call_next=_passthrough
+        )
+    shadowed = [e for e in logs if e["event"] == "hitl_shadowed"]
+    assert len(shadowed) == 1
+    assert shadowed[0]["arguments_summary"] == _build_arguments_summary(_gated_kwargs())
+    assert _CRED_SHAPED not in json.dumps(shadowed[0], default=str)
+    assert _HEX32 not in json.dumps(shadowed[0], default=str)
+
+
+# ── build_hitl_middleware maps every config field ────────────────────────────
+# Its tests read only the reconciler grace, so `shadow=[]` and `approve_hint=None` survived.
+
+
+@pytest.mark.asyncio
+async def test_build_hitl_middleware_maps_shadow_and_approve_hint(tmp_path: Path) -> None:
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    from scoped_mcp.hitl import build_hitl_middleware
+    from scoped_mcp.manifest import HitlConfig
+
+    pub = tmp_path / "k.pub"
+    pub.write_bytes(
+        Ed25519PrivateKey.generate()
+        .public_key()
+        .public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
+    )
+    pub.chmod(0o600)
+    cfg = HitlConfig(
+        approval_required=["gitea_pr_merge"],
+        shadow=["filesystem_write_*"],
+        signing={
+            "mode": "observe",
+            "public_key_path": str(pub),
+            "approve_command": "sudo -u approver scoped-mcp-approve",
+        },
+    )
+    mw = build_hitl_middleware(cfg, InProcessBackend(), "research-01", "research")
+    assert mw._shadow_patterns == ["filesystem_write_*"]
+    assert mw._approve_hint == "sudo -u approver scoped-mcp-approve"
+
+    # And through behaviour: the shadowed tool never runs; the rejection names the hint.
+    upstream = AsyncMock(side_effect=AssertionError("shadowed tool ran"))
+    result = await mw(
+        agent_ctx=None, tool_name="filesystem_write_file", kwargs={}, call_next=upstream
+    )
+    assert result["shadow"] is True
+    with pytest.raises(HitlRejectedError, match="sudo -u approver scoped-mcp-approve research-01"):
+        await mw(agent_ctx=None, tool_name="gitea_pr_merge", kwargs={}, call_next=_passthrough)

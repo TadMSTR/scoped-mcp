@@ -126,3 +126,48 @@ async def test_wrap_propagates_handler_signature(agent_ctx):
     assert "message" in sig.parameters
     assert "count" in sig.parameters
     assert sig.parameters["count"].default == 1
+
+
+# ── parameter types survive the wrapper ──────────────────────────────────────
+# Typing every wrapper parameter Any survived the suite: the signature test reads only
+# names and defaults. FastMCP takes argument types from __annotations__, so every module
+# tool would accept any JSON type, and a list `body` would skip the argument filter.
+
+
+async def test_wrap_keeps_parameter_types_for_validation(agent_ctx):
+    from fastmcp import Client, FastMCP
+    from fastmcp.exceptions import ToolError
+
+    from scoped_mcp.contrib.arg_filter import ArgumentFilterMiddleware
+
+    ran: list[tuple] = []
+
+    async def write_note(body: str, count: int = 1) -> str:
+        ran.append((body, count))
+        return "written"
+
+    block = ArgumentFilterMiddleware(
+        rules=[{"name": "no-drop", "pattern": "DROP", "fields": ["body"], "action": "block"}],
+        agent_id=agent_ctx.agent_id,
+    )
+    wrapped = MiddlewareChain([block]).wrap("write_note", write_note, agent_ctx)
+
+    hints = wrapped.__annotations__
+    assert hints["body"] in (str, "str")
+    assert hints["count"] in (int, "int")
+
+    server = FastMCP("types-test")
+    server.tool(wrapped)
+    tools = {t.name: t for t in await server.list_tools()}
+    props = tools["write_note"].parameters["properties"]
+    assert props["body"]["type"] == "string"
+    assert props["count"]["type"] == "integer"
+
+    async with Client(server) as client:
+        ok = await client.call_tool("write_note", {"body": "ok", "count": 2})
+        assert ok.content[0].text == "written"
+        with pytest.raises(ToolError):
+            await client.call_tool("write_note", {"body": ["DROP everything"]})
+        with pytest.raises(ToolError):
+            await client.call_tool("write_note", {"body": "ok", "count": "abc"})
+    assert ran == [("ok", 2)], "a mistyped argument reached the handler"

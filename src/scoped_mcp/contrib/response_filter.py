@@ -56,7 +56,7 @@ from ._decode import Unscannable, decode_candidates
 logger = structlog.get_logger("audit")
 
 _REDACT_PLACEHOLDER = "[REDACTED]"
-# Cap on a text-typed blob's decoded bytes. Above it the blob cannot be scanned and the
+# Cap on a scanned blob's decoded bytes. Above it the blob cannot be scanned and the
 # response is blocked (audit R2-02). The same size as _decode.MAX_DECODED_BYTES, which caps
 # the decode candidates of one value, all together, under a rule's ``decode`` steps.
 _MAX_TEXT_BLOB_BYTES = 4 * 1024 * 1024
@@ -97,8 +97,10 @@ def _compile_rule(rule: dict[str, Any]) -> _CompiledRule:
 
 
 def _b64_decode_blob(value: str) -> str | None:
-    """Strictly decode a text-typed blob, or None if it is oversized or malformed."""
-    if (len(value) * 3) // 4 > _MAX_TEXT_BLOB_BYTES:
+    """Strictly decode a scanned blob, or None if it is oversized or malformed."""
+    # The longest padded base64 of _MAX_TEXT_BLOB_BYTES bytes. len*3//4 overshoots a
+    # padded value by up to 2 bytes, which refused a blob right at the cap.
+    if len(value) > 4 * -(-_MAX_TEXT_BLOB_BYTES // 3):
         return None
     try:
         decoded = base64.b64decode(value, validate=True)
@@ -197,15 +199,32 @@ def _apply_rule_to_string(
 # ResourceLink names/titles/descriptions reach the agent too.
 _CONTENT_BLOCK_TYPES = (TextContent, ImageContent, AudioContent, ResourceLink, EmbeddedResource)
 
-_TEXT_MIME_EXACT = frozenset({"application/json", "application/xml"})
+# Blob types that are never scanned. Everything else is scanned as text, so an
+# unlisted type fails closed: YAML, TOML, shell, PEM, SQL and form-encoded blobs carry
+# credentials as readily as text/plain does. application/octet-stream is not listed: it
+# means "unknown", and it is the type a .env, key or credentials file is usually given.
+_BINARY_MIME_TOP = frozenset({"image", "audio", "video", "font"})
+_BINARY_MIME_EXACT = frozenset(
+    {
+        "application/zip",
+        "application/pdf",
+        "application/gzip",
+    }
+)
 
 
-def _is_text_mime(mime: str | None) -> bool:
-    """True for blobs that may hold text: text/*, JSON, XML, or no declared type."""
+def _is_binary_mime(mime: str | None) -> bool:
+    """True only for known binary blob types. No declared type is not binary.
+
+    A ``+json`` or ``+xml`` suffix is text whatever the top-level type, so
+    ``image/svg+xml`` is scanned.
+    """
     if not mime:
-        return True
+        return False
     base = mime.split(";", 1)[0].strip().lower()
-    return base.startswith("text/") or base in _TEXT_MIME_EXACT or base.endswith(("+json", "+xml"))
+    if base.endswith(("+json", "+xml")):
+        return False
+    return base.split("/", 1)[0] in _BINARY_MIME_TOP or base in _BINARY_MIME_EXACT
 
 
 def _block_response(rule_name: str, tool_name: str, agent_id: str) -> None:
@@ -226,7 +245,9 @@ def _scan_text_blob(
     tool_name: str,
     agent_id: str,
 ) -> None:
-    """Scan a text-typed base64 blob. Any ``block`` or ``redact`` match blocks the response.
+    """Scan a base64 blob whose type is not known binary.
+
+    Any ``block`` or ``redact`` match blocks the response.
 
     Redacting inside base64 is not meaningful, so ``redact`` escalates to ``block`` here.
     A blob that cannot be decoded (over ``_MAX_TEXT_BLOB_BYTES``, or malformed) blocks too.
@@ -262,9 +283,10 @@ def _filter_content_block(
     """Filter every string on an MCP content block, then re-validate it into its type.
 
     Binary payloads (image/audio ``data``, resource ``blob``) are lifted out before the
-    string pass so a pattern can never rewrite base64. Text-typed blobs are scanned
-    decoded instead (``_scan_text_blob``). If redaction leaves a field the model rejects
-    (e.g. a URI redacted whole), the response is blocked rather than forwarded unfiltered.
+    string pass so a pattern can never rewrite base64. Every blob not of a known binary
+    type (``_is_binary_mime``) is scanned decoded instead (``_scan_text_blob``). If
+    redaction leaves a field the model rejects (e.g. a URI redacted whole), the response
+    is blocked rather than forwarded unfiltered.
     """
     dumped = block.model_dump(by_alias=True, mode="json", exclude_unset=True)
     payload_holder: dict[str, Any] | None = None
@@ -278,7 +300,7 @@ def _filter_content_block(
         # that also has `text` (not valid MCP; mcp.types parses it as TextResourceContents).
         # Both get the blob treatment, so the extra cannot go out through the string-leaf
         # decode path instead of the blob scan (audit R3-01).
-        if _is_text_mime(block.resource.mimeType):
+        if not _is_binary_mime(block.resource.mimeType):
             _scan_text_blob(blob, rules, tool_name, agent_id)
         payload_holder, payload_key = dumped["resource"], "blob"
     payload = payload_holder.pop(payload_key) if payload_holder is not None else None

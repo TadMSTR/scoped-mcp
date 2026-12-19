@@ -230,3 +230,58 @@ async def test_decide_marks_the_request_decided(redis_client, decision):
             f"scoped-mcp:test-agent-1:hitl:denied:{approval_id}",
             "scoped-mcp:test-agent-1:hitl:preapproved:t:h",
         )
+
+
+# ── `hitl reject` through run_hitl_command (no Redis needed) ─────────────────
+# Reject tests called _decide directly with the literal "reject". Mapping a reasonless
+# reject to approve in run_hitl_command survived, which would write a pre-approval token.
+
+
+class _MemRedis:
+    """The subset of redis.asyncio _decide uses, over a dict."""
+
+    def __init__(self) -> None:
+        self.store: dict[str, str] = {}
+
+    async def get(self, k: str) -> str | None:
+        return self.store.get(k)
+
+    async def set(self, k: str, v: str, ex: int | None = None) -> None:
+        self.store[k] = v
+
+    async def delete(self, k: str) -> None:
+        self.store.pop(k, None)
+
+    async def aclose(self) -> None:
+        pass
+
+
+@pytest.mark.parametrize("reason", [None, "", "wrong target"])
+def test_run_hitl_command_reject_writes_no_preapproval(tmp_path, monkeypatch, capsys, reason):
+    import redis.asyncio as aioredis
+
+    from scoped_mcp.hitl_events import deny_tombstone_key
+
+    manifest = tmp_path / "m.yaml"
+    manifest.write_text(
+        "agent_type: build\nmodules:\n  filesystem:\n    mode: read\n"
+        "    config:\n      base_path: /tmp/x\n"
+        "state_backend:\n  type: dragonfly\n  url: 'redis://127.0.0.1:1/15'\n"
+        "hitl:\n  approval_required: ['*']\n"
+    )
+    approval_id = "developer.abcdef123456"
+    fake = _MemRedis()
+    pending_key = _key_for(approval_id)
+    fake.store[pending_key] = json.dumps(
+        {"tool": "gitea_pr_merge", "args_hash": "deadbeefcafe0001", "approval_id": approval_id}
+    )
+    monkeypatch.setattr(aioredis, "from_url", lambda *a, **k: fake)
+
+    ns = argparse.Namespace(
+        manifest=str(manifest), hitl_command="reject", approval_id=approval_id, reason=reason
+    )
+    assert run_hitl_command(ns) == 0
+    assert capsys.readouterr().out.strip() == f"rejected: {approval_id}"
+    assert [k for k in fake.store if ":preapproved:" in k] == []
+    assert pending_key not in fake.store
+    assert f"scoped-mcp:developer:{deny_tombstone_key(approval_id)}" in fake.store
