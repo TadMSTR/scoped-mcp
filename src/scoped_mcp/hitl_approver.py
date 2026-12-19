@@ -126,7 +126,7 @@ def _fingerprint(value: Any) -> str:
 
 # Member keys shown in clear even under a secret-looking ancestor: what they hold says
 # what is being signed (``auth: {"role": "admin"}``) and is never itself a credential.
-_NEVER_SECRET_KEYS = frozenset({"role", "type", "scheme", "mode", "username", "user"})
+_PLAIN_MEMBER_KEYS = frozenset({"role", "type", "scheme", "mode", "username", "user"})
 
 
 def _display_value(value: Any, key: str = "", under_secret: bool = False) -> Any:
@@ -143,7 +143,7 @@ def _display_value(value: Any, key: str = "", under_secret: bool = False) -> Any
 
     A container under a secret-looking key is shown member by member, never hidden
     whole, so its structure stays readable. Every scalar below that key is hidden,
-    however deep, unless its own key is in ``_NEVER_SECRET_KEYS``:
+    however deep, unless its own key is in ``_PLAIN_MEMBER_KEYS``:
     ``auth: {"role": "admin", "basic": ...}`` shows the role and hides the rest, and
     ``password: {"value": ...}`` hides the value. A list's members take the list's key.
     """
@@ -154,7 +154,7 @@ def _display_value(value: Any, key: str = "", under_secret: bool = False) -> Any
         return [_display_value(v, key, under_secret) for v in value]
     if isinstance(value, bool):
         return value
-    if sensitive or (under_secret and key.lower() not in _NEVER_SECRET_KEYS):
+    if sensitive or (under_secret and key.lower() not in _PLAIN_MEMBER_KEYS):
         return _fingerprint(value)
     return value
 

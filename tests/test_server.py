@@ -494,11 +494,12 @@ def _neuter_otel_export(monkeypatch) -> list:
 
 
 def test_build_middleware_installs_redacting_tracer_provider(monkeypatch) -> None:
+    # First, so a missing otel extra skips the test rather than erroring on the import.
+    installed = _neuter_otel_export(monkeypatch)
     from opentelemetry.sdk.trace import TracerProvider
 
     from scoped_mcp.contrib.otel import RedactingSpanExporter
 
-    installed = _neuter_otel_export(monkeypatch)
     monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector.test:4317")
 
     _build_middleware("agent-x", "research", _state(), None, None, None)
@@ -570,7 +571,17 @@ def test_run_serve_redacts_values_behind_manifest_var_names(
     with (
         patch("scoped_mcp.server.configure_logging"),
         patch("scoped_mcp.server.build_server"),
-        patch("scoped_mcp.server.signal.signal"),
+        patch("scoped_mcp.server.signal.signal") as register,
     ):
         server_mod._run_serve(argparse.Namespace(manifest=manifest, transport="stdio"))
     assert secret not in _redact_string(f"header {secret} sent")
+    # The patch above is not only there to keep the handler off the test process:
+    # without the registration, PM2's stop is a SIGKILL that skips module shutdown hooks.
+    import signal
+
+    register.assert_called_once()
+    signum, handler = register.call_args.args
+    assert signum == signal.SIGTERM
+    with pytest.raises(SystemExit) as exited:
+        handler(signal.SIGTERM, None)
+    assert exited.value.code == 0
