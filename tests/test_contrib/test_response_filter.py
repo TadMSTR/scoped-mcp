@@ -322,3 +322,77 @@ def test_unscannable_text_blob_blocks(blob: str) -> None:
     rf = _make_filter([_R2_RULE])
     with pytest.raises(ConfigError, match="blocked by response filter policy"):
         rf.filter_response([_text_blob(blob)], "t", "agent-1")
+
+
+# ── blob classification fails closed (b17ad931) ──────────────────────────────
+# Blobs counted as text only for text/*, JSON and XML, so a YAML, TOML, shell, PEM,
+# SQL or form-encoded blob went out unscanned even under a redact rule. Only known
+# binary types skip the scan now; a matching text blob blocks (redacting inside base64
+# means nothing, as for text/plain).
+
+_TEXT_LIKE_BLOB_TYPES = [
+    "application/yaml",
+    "application/x-yaml",
+    "application/toml",
+    "application/javascript",
+    "application/x-sh",
+    "application/x-pem-file",
+    "application/sql",
+    "application/x-ndjson",
+    "application/x-www-form-urlencoded",
+    "application/vnd.unknown-config",
+    "image/svg+xml",
+    "APPLICATION/YAML; charset=utf-8",
+]
+
+
+def _typed_blob(
+    blob: str, mime: str | None, uri: str = "file:///srv/app/config"
+) -> EmbeddedResource:
+    from mcp.types import BlobResourceContents
+
+    return EmbeddedResource(
+        type="resource", resource=BlobResourceContents(uri=uri, blob=blob, mimeType=mime)
+    )
+
+
+@pytest.mark.parametrize("mime", _TEXT_LIKE_BLOB_TYPES)
+def test_text_like_blob_with_a_credential_is_blocked(mime: str) -> None:
+    rf = _make_filter([_R2_RULE])
+    image = ImageContent(type="image", data=_b64("png-bytes"), mimeType="image/png")
+    blob = _typed_blob(_b64(f"token: {_R2_TOKEN}\n"), mime)
+    with pytest.raises(ConfigError, match="blocked by response filter policy"):
+        rf.filter_response([image, blob], "t", "agent-1")
+
+
+@pytest.mark.parametrize("mime", _TEXT_LIKE_BLOB_TYPES)
+def test_clean_text_like_blob_still_passes_unchanged(mime: str) -> None:
+    rf = _make_filter([_R2_RULE])
+    blob = _b64("key: value\n")
+    assert rf.filter_response([_typed_blob(blob, mime)], "t", "agent-1")[0].resource.blob == blob
+
+
+@pytest.mark.parametrize(
+    "mime",
+    [
+        "image/png",
+        "audio/ogg",
+        "video/mp4",
+        "font/woff2",
+        "application/octet-stream",
+        "application/zip",
+        "application/pdf",
+        "application/gzip",
+    ],
+)
+def test_known_binary_blob_is_not_scanned(mime: str) -> None:
+    """A binary blob is passed through as is, even when its bytes happen to decode."""
+    rf = _make_filter([_R2_RULE])
+    blob = _b64(f"token: {_R2_TOKEN}\n")
+    assert rf.filter_response([_typed_blob(blob, mime)], "t", "agent-1")[0].resource.blob == blob
+
+
+def test_untyped_blob_is_scanned_as_text() -> None:
+    rf = _make_filter([_R2_RULE])
+    with pytest.raises(ConfigError, match="blocked by response filter policy"):
+        rf.filter_response([_typed_blob(_b64(_R2_TOKEN), None)], "t", "agent-1")

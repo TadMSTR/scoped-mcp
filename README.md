@@ -1073,12 +1073,16 @@ guarantees. All are off by default; enable per-agent in the manifest:
     entirely.
   - **What is never rewritten.** Image/audio `data` and resource `blob`s are taken out of
     the string pass, so a pattern can never corrupt base64.
-  - **Text-typed blobs.** An embedded blob whose `mimeType` is `text/*`, JSON, XML,
-    `+json`/`+xml`, or absent is base64-decoded (4 MiB cap) and checked. A `block` *or*
+  - **Blobs** (v1.25.0: fail closed). An embedded blob is base64-decoded (4 MiB cap) and
+    checked unless its `mimeType` is a known binary type: `image/*`, `audio/*`,
+    `video/*`, `font/*`, `application/octet-stream`, `application/zip`,
+    `application/pdf` or `application/gzip`. Any other type, including YAML, TOML,
+    shell, PEM and types scoped-mcp has never heard of, is scanned, and so is a blob with
+    no type; a `+json`/`+xml` type (`image/svg+xml`) counts as text. A `block` *or*
     `redact` match blocks the response, since redacting inside base64 means nothing. A
-    blob over the cap, or one that is not strict padded standard-alphabet base64, is
-    blocked as `text-blob-unscannable` — read that as a format mismatch, not a detected
-    leak. Blobs labelled binary (`application/octet-stream`, `image/*`, ...) are not
+    scanned blob over the cap, or one that is not strict padded standard-alphabet base64,
+    is blocked as `text-blob-unscannable` — read that as a format mismatch, not a
+    detected leak. Before v1.25.0 only `text/*`, JSON, XML and `+json`/`+xml` blobs were
     scanned.
   - **`redact` with `decode`.** When only a decoded candidate matches (e.g. a
     base64-encoded credential), the whole value is replaced with `[REDACTED]`. Before

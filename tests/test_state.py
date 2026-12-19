@@ -288,3 +288,29 @@ async def test_dragonfly_refusal_carries_retry_after(dragonfly_backend) -> None:
     allowed, count = await dragonfly_backend.increment(key, 60, 2)
     assert (allowed, count) == (False, 2)
     await dragonfly_backend._client.delete(dragonfly_backend._key(key))
+
+
+# ── get_delete is the atomic single-use claim ────────────────────────────────
+# Nothing called DragonflyBackend.get_delete, so getdel -> get survived: a pre-approval
+# token, an OTP or a pending record could then be claimed twice. Skips without a server
+# on 127.0.0.1:6379 (CI runs it against its redis:7 service).
+
+
+@pytest.mark.asyncio
+@_skip_no_dragonfly
+async def test_dragonfly_get_delete_claims_exactly_once(dragonfly_backend) -> None:
+    import asyncio
+
+    key = "hitl:preapproved:test_tool:getdel"
+    await dragonfly_backend._client.delete(dragonfly_backend._key(key))
+    try:
+        await dragonfly_backend.set_with_ttl(key, "token-value", 60)
+        results = await asyncio.gather(
+            dragonfly_backend.get_delete(key), dragonfly_backend.get_delete(key)
+        )
+        # Exactly one claimant gets the value.
+        assert sorted(results, key=lambda r: r is None) == ["token-value", None]
+        assert await dragonfly_backend.get(key) is None
+        assert await dragonfly_backend.get_delete(key) is None
+    finally:
+        await dragonfly_backend._client.delete(dragonfly_backend._key(key))

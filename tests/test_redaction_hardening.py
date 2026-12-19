@@ -393,3 +393,99 @@ def test_top_level_key_name_is_redacted_in_the_rendered_line(tmp_path: pathlib.P
     assert "eyJhbGci" not in text
     for line in text.splitlines():
         json.loads(line)
+
+
+# ── add_redaction_values merges into the set; it never replaces it ───────────
+# Mutation `names = {}` survived: no test called add_redaction_values on a non-empty set.
+
+
+def test_add_redaction_values_keeps_env_manifest_and_vault_values() -> None:
+    from scoped_mcp.audit import _redact_string, add_redaction_values, configure_value_redaction
+
+    env_secret = "re-T6yU8iO0pA2sD4fG"  # gitleaks:allow
+    manifest_secret = "rm-H1jK3lZ5xC7vB9nM"  # gitleaks:allow
+    vault_secret = "rv-Q2wE4rT6yU8iO0pA"  # gitleaks:allow
+    module_secret = "rc-Z9xC7vB5nM3lK1jH"  # gitleaks:allow
+    try:
+        configure_value_redaction(
+            ["MANIFEST_REFERENCED"],
+            environ={"FOO_TOKEN": env_secret, "MANIFEST_REFERENCED": manifest_secret},
+            extra_values={"vault:some_key": vault_secret},
+        )
+        add_redaction_values({"credential:module_key": module_secret})
+        for secret in (env_secret, manifest_secret, vault_secret, module_secret):
+            assert secret not in _redact_string(f"x {secret} y"), secret
+    finally:
+        configure_value_redaction(environ={})
+
+
+# ── header-family and bare credential key names (#1759) ──────────────────
+# Proxy-Authorization and Set-Cookie normalised correctly but were neither exact keys
+# nor suffix matches, and bare `auth` / `credentials` were not keys at all. A `Basic
+# <b64>` value matches no value pattern, so the key was the only guard. Each name is
+# checked in header, camelCase and snake_case form.
+
+_HEADER_FAMILY_NAMES = [
+    "Proxy-Authorization",
+    "proxyAuthorization",
+    "proxy_authorization",
+    "X-Forwarded-Authorization",
+    "Set-Cookie",
+    "setCookie",
+    "set_cookie",
+    "X-Session-Cookie",
+    "credentials",
+    "Credentials",
+    "CREDENTIALS",
+    "credential",
+    "auth",
+    "Auth",
+    "AUTH",
+    "cookies",
+    "Cookies",
+    "X-Auth-Token",
+    "x_auth_token",
+]
+
+# Near misses the widening must not catch: measured, not assumed.
+_HEADER_FAMILY_PLAIN = [
+    "author",
+    "authority",
+    "authorName",
+    "authored_by",
+    "authorization_required",
+    "authUrl",
+    "auth_url",
+    "auth_mode",
+    "authenticated",
+    "oauth",
+    "cookie_policy",
+    "cookiePolicy",
+    "cookie_jar_path",
+    "credentials_path",
+    "credentialsFile",
+    "credential_source",
+]
+
+
+@pytest.mark.parametrize("name", _HEADER_FAMILY_NAMES)
+def test_header_family_and_bare_credential_names_are_sensitive(name: str) -> None:
+    basic = "Basic dXNlcjpodW50ZXIyLXBsYWlu"  # gitleaks:allow
+    assert _key_looks_sensitive(name)
+    assert _sanitize_value({name: basic}) == {name: "<redacted>"}
+
+
+@pytest.mark.parametrize("name", _HEADER_FAMILY_PLAIN)
+def test_header_family_near_misses_stay_plain(name: str) -> None:
+    assert not _key_looks_sensitive(name)
+    assert _sanitize_value({name: "plain-value-42"}) == {name: "plain-value-42"}
+
+
+def test_header_family_names_select_env_values_for_redaction() -> None:
+    """The same predicate picks env values for the by-value set."""
+    from scoped_mcp.audit import _name_holds_secret
+
+    for name in ("PROXY_AUTHORIZATION", "UPSTREAM_SET_COOKIE", "AUTH", "CREDENTIALS"):
+        assert _name_holds_secret(name), name
+    for name in ("AUTHOR", "COOKIE_POLICY", "CREDENTIALS_PATH", "AUTH_URL"):
+        assert not _name_holds_secret(name), name

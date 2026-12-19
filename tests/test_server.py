@@ -361,3 +361,184 @@ def test_startup_failure_stderr_is_redacted(
     assert password not in err
     assert "vaultuser" not in err
     assert token not in err
+
+
+# ── _run_serve hands the HTTP bearer verifier to build_server (#1698) ──
+# A mutation run showed `auth=auth` -> `auth=None` survived the suite: the no-token test
+# exits before build_server runs, and the bind test never read the kwarg. A broker then
+# serves /mcp with no bearer check.
+
+
+def _serve_http(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, build_side_effect=None):
+    from unittest.mock import MagicMock, patch
+
+    from scoped_mcp import server as server_mod
+
+    manifest = _write(tmp_path, _VALID_MANIFEST)
+    monkeypatch.setenv("AGENT_ID", "dev")
+    monkeypatch.setenv("AGENT_TYPE", "research")
+    monkeypatch.setenv("SCOPED_MCP_BEARER_TOKEN", "wired-bearer-token")
+    monkeypatch.delenv("OTEL_EXPORTER_OTLP_ENDPOINT", raising=False)
+    built_auth: list = []
+    real_build_auth = server_mod._build_http_auth
+
+    def _capture_auth(*a, **k):
+        verifier = real_build_auth(*a, **k)
+        built_auth.append(verifier)
+        return verifier
+
+    with (
+        patch("scoped_mcp.server.configure_logging"),
+        patch("scoped_mcp.server._build_http_auth", side_effect=_capture_auth),
+        patch("scoped_mcp.server.build_server", side_effect=build_side_effect) as build,
+        patch("scoped_mcp.server.signal.signal"),
+    ):
+        if build_side_effect is None:
+            build.return_value = MagicMock()
+        server_mod._run_serve(
+            argparse.Namespace(
+                manifest=manifest, transport="http", host="127.0.0.1", port=8471, path="/mcp"
+            )
+        )
+    return build, built_auth
+
+
+def test_run_serve_passes_the_built_bearer_verifier_to_build_server(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from scoped_mcp.http_auth import BearerTokenVerifier
+
+    build, built_auth = _serve_http(tmp_path, monkeypatch)
+    assert len(built_auth) == 1
+    assert isinstance(built_auth[0], BearerTokenVerifier)
+    build.assert_called_once()
+    # Identity, not just non-None: the verifier _build_http_auth returned is the one served.
+    assert build.call_args.kwargs["auth"] is built_auth[0]
+    assert build.call_args.kwargs["transport"] == "http"
+    build.return_value.run.assert_called_once_with(
+        transport="streamable-http", host="127.0.0.1", port=8471, path="/mcp"
+    )
+
+
+def test_run_serve_http_app_refuses_mcp_without_bearer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """End to end: the server _run_serve builds refuses /mcp with no or a wrong bearer."""
+    from unittest.mock import MagicMock
+
+    from starlette.testclient import TestClient
+
+    from scoped_mcp.registry import build_server as real_build_server
+
+    servers: list = []
+
+    def _real_build(*a, **k):
+        servers.append(real_build_server(*a, **k))
+        # Hand _run_serve a stand-in so .run() binds nothing.
+        return MagicMock()
+
+    _serve_http(tmp_path, monkeypatch, build_side_effect=_real_build)
+    assert len(servers) == 1
+    body = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+    with TestClient(servers[0].http_app(path="/mcp")) as client:
+        assert client.post("/mcp", json=body).status_code == 401
+        wrong = {"Authorization": "Bearer not-the-token"}
+        assert client.post("/mcp", json=body, headers=wrong).status_code == 401
+        good = {"Authorization": "Bearer wired-bearer-token"}
+        assert client.post("/mcp", json=body, headers=good).status_code != 401
+
+
+# ── the shadow-only half of the HITL registration condition ──
+# `or hitl_cfg.shadow` was never run: every test set approval_required, or nothing.
+# Dropping it builds no HitlMiddleware for a shadow-only manifest, so shadowed tools run.
+
+
+@pytest.mark.asyncio
+async def test_build_middleware_registers_hitl_for_shadow_only_config(monkeypatch) -> None:
+    from scoped_mcp.identity import AgentContext
+    from scoped_mcp.middleware import MiddlewareChain
+
+    monkeypatch.delenv("OTEL_EXPORTER_OTLP_ENDPOINT", raising=False)
+    mw = _build_middleware("agent-x", "research", _state(), None, None, HitlConfig(shadow=["x_*"]))
+    assert [type(m) for m in mw] == [SessionAttributionMiddleware, HitlMiddleware]
+
+    ran: list[str] = []
+
+    async def x_delete(path: str) -> str:
+        ran.append(path)
+        return "EXECUTED"
+
+    ctx = AgentContext(agent_id="agent-x", agent_type="research")
+    wrapped = MiddlewareChain(mw).wrap("x_delete", x_delete, agent_ctx=ctx)
+    result = await wrapped(path="/srv/data")
+    assert ran == [], "a shadowed tool reached its handler"
+    assert result["shadow"] is True
+
+
+# ── the OTel branch installs the redacting tracer provider (#1677) ──
+# Deleting the install_tracer_provider() call survived: the existing test checks only the
+# middleware types. Client spans would then export without RedactingSpanExporter.
+
+
+def _neuter_otel_export(monkeypatch) -> list:
+    """Record every provider set, and stop the exporter reaching a network."""
+    pytest.importorskip("opentelemetry.sdk.trace")
+    from opentelemetry import trace
+
+    grpc_trace = pytest.importorskip("opentelemetry.exporter.otlp.proto.grpc.trace_exporter")
+    installed: list = []
+    monkeypatch.setattr(trace, "set_tracer_provider", installed.append)
+    monkeypatch.setattr(grpc_trace, "OTLPSpanExporter", lambda *a, **k: object())
+    monkeypatch.delenv("OTEL_EXPORTER_OTLP_PROTOCOL", raising=False)
+    return installed
+
+
+def test_build_middleware_installs_redacting_tracer_provider(monkeypatch) -> None:
+    from opentelemetry.sdk.trace import TracerProvider
+
+    from scoped_mcp.contrib.otel import RedactingSpanExporter
+
+    installed = _neuter_otel_export(monkeypatch)
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector.test:4317")
+
+    _build_middleware("agent-x", "research", _state(), None, None, None)
+
+    assert len(installed) == 1, "the OTel branch did not install a tracer provider"
+    provider = installed[0]
+    assert isinstance(provider, TracerProvider)
+    processors = provider._active_span_processor._span_processors
+    exporters = [p.span_exporter for p in processors]
+    try:
+        assert any(isinstance(e, RedactingSpanExporter) for e in exporters), exporters
+    finally:
+        provider.shutdown()
+
+
+def test_build_middleware_installs_no_tracer_provider_without_endpoint(monkeypatch) -> None:
+    installed = _neuter_otel_export(monkeypatch)
+    monkeypatch.delenv("OTEL_EXPORTER_OTLP_ENDPOINT", raising=False)
+    _build_middleware("agent-x", "research", _state(), None, None, None)
+    assert installed == []
+
+
+# ── manifest rate-limit and argument-filter config reaches the middleware ──
+# The stack tests compared types only, so `per_tool=None` or `rules=[]` survived.
+
+
+def test_build_middleware_passes_rate_limit_and_filter_config(monkeypatch) -> None:
+    monkeypatch.delenv("OTEL_EXPORTER_OTLP_ENDPOINT", raising=False)
+    rule = ArgumentFilterRule(name="no-secrets", pattern="secret")
+    mw = _build_middleware(
+        "agent-x",
+        "research",
+        _state(),
+        RateLimitsConfig(global_limit="5/minute", per_tool={"filesystem_write_file": "20/minute"}),
+        [rule],
+        None,
+    )
+    rate, filt = mw[0], mw[1]
+    assert isinstance(rate, RateLimitMiddleware)
+    assert rate._global_spec == "5/minute"
+    assert rate._per_tool == {"filesystem_write_file": (20, 60, "20/minute")}
+    assert isinstance(filt, ArgumentFilterMiddleware)
+    assert [r.name for r in filt._rules] == ["no-secrets"]

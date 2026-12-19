@@ -239,3 +239,251 @@ def test_flaky_module_really_failed_at_startup(
     server = _build(agent_ctx, manifest, transport="http")
 
     assert not any(t.name.startswith("heal_") for t in asyncio.run(server.list_tools()))
+
+
+# ── signing enforce reaches the /hitl/approve route (build_server) ───────────
+# register_hitl_routes' allow_unsigned_approve was tested directly only. Hardcoding it to
+# True in build_server survived: an enforce broker would serve unsigned approvals.
+
+_HITL_AGENT = "test-agent-1"
+_HITL_APPROVAL_ID = f"{_HITL_AGENT}.abc123def456"
+_HITL_BEARER = "hitl-endpoint-bearer"
+
+
+def _hitl_manifest(signing: dict[str, Any]) -> Manifest:
+    return Manifest.model_validate(
+        {
+            "agent_type": "research",
+            "modules": {"mod": {"type": "wiring", "mode": "write", "config": {}}},
+            "state_backend": {"type": "dragonfly", "url": "redis://127.0.0.1:1"},
+            "hitl": {"approval_required": ["mod_poke"], "signing": signing},
+        }
+    )
+
+
+def _seeded_state() -> Any:
+    import json
+
+    from scoped_mcp.hitl import _otp_key
+    from scoped_mcp.state import InProcessBackend
+
+    state = InProcessBackend()
+    record = {
+        "tool": "mod_poke",
+        "agent_id": _HITL_AGENT,
+        "args_hash": "deadbeefcafe0001",
+        "approval_id": _HITL_APPROVAL_ID,
+    }
+    state._store[f"hitl:{_HITL_APPROVAL_ID}"] = (json.dumps(record), time.monotonic() + 300)
+    state._store[_otp_key(_HITL_APPROVAL_ID)] = ("seed-otp", time.monotonic() + 300)
+    return state
+
+
+def _post_unsigned_approve(agent_ctx: AgentContext, manifest: Manifest, state: Any) -> int:
+    from starlette.testclient import TestClient
+
+    server = _build(agent_ctx, manifest, transport="http", state=state)
+    with TestClient(server.http_app()) as client:
+        return client.post(
+            "/hitl/approve",
+            json={"approval_id": _HITL_APPROVAL_ID},
+            headers={"Authorization": f"Bearer {_HITL_BEARER}"},
+        ).status_code
+
+
+def _preapprovals(state: Any) -> list[str]:
+    return [k for k in state._store if ":preapproved:" in k]
+
+
+def test_build_server_enforce_refuses_unsigned_http_approve(
+    agent_ctx: AgentContext, monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    monkeypatch.setenv("SCOPED_MCP_HITL_TOKEN", _HITL_BEARER)
+    state = _seeded_state()
+    manifest = _hitl_manifest({"mode": "enforce", "public_key_path": str(tmp_path / "k.pub")})
+    status = _post_unsigned_approve(agent_ctx, manifest, state)
+    assert status in (404, 405), f"unsigned approve answered {status} under enforce"
+    assert _preapprovals(state) == []
+    assert f"hitl:{_HITL_APPROVAL_ID}" in state._store
+
+
+def test_build_server_signing_off_accepts_unsigned_http_approve(
+    agent_ctx: AgentContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The control: the same request is accepted with signing off."""
+    monkeypatch.setenv("SCOPED_MCP_HITL_TOKEN", _HITL_BEARER)
+    state = _seeded_state()
+    assert _post_unsigned_approve(agent_ctx, _hitl_manifest({"mode": "off"}), state) == 200
+    assert len(_preapprovals(state)) == 1
+
+
+# ── per-module Vault keys, and the redaction set they join ───────────────────
+# The only Vault build_server test used a module with no credentials, so the
+# filter_vault_credentials call and the add_redaction_values merge were never reached.
+
+_VAULT_BUNDLE = {
+    "alpha_token": "va-Q7mZ4kP9wX2rT8nL",  # gitleaks:allow
+    "beta_token": "vb-J3hY6uE1sD5fG0cV",  # gitleaks:allow
+    "signing_private_key": "vs-N8bM2qW4eR6tY1uI",  # gitleaks:allow
+}
+_ENV_SECRET = "ve-K5lP0oA9sZ3xC7vB"  # gitleaks:allow
+_MANIFEST_VAR_SECRET = "vm-F2gH4jK6lM8nB0vC"  # gitleaks:allow
+
+
+class _CredModule(ToolModule):
+    """Records the credentials the registry constructs it with."""
+
+    scoping = None
+    optional_credentials: ClassVar[list[str]] = []
+    seen: ClassVar[dict[str, dict[str, str]]] = {}
+
+    def __init__(self, agent_ctx: Any, credentials: dict[str, str], config: dict) -> None:
+        super().__init__(agent_ctx, credentials, config)
+        type(self).seen[self.name] = dict(credentials)
+
+    @tool(mode="read")
+    async def ping(self) -> str:
+        return "pong"
+
+
+class _AlphaModule(_CredModule):
+    name = "alpha"
+    required_credentials: ClassVar[list[str]] = ["alpha_token"]
+
+
+class _BetaModule(_CredModule):
+    name = "beta"
+    required_credentials: ClassVar[list[str]] = ["beta_token"]
+
+
+class _VaultSource:
+    def __init__(self, **kw: object) -> None:
+        pass
+
+    def fetch(self) -> dict[str, str]:
+        return dict(_VAULT_BUNDLE)
+
+
+def _build_vault_server(
+    agent_ctx: AgentContext, monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    from scoped_mcp import credentials_vault
+    from scoped_mcp.audit import configure_value_redaction
+    from scoped_mcp.manifest import load_manifest, manifest_env_var_names
+
+    monkeypatch.setenv("WIRING_TEST_API_TOKEN", _ENV_SECRET)
+    monkeypatch.setenv("WIRING_TEST_DSN", _MANIFEST_VAR_SECRET)
+    path = tmp_path / "m.yaml"
+    path.write_text(
+        "agent_type: research\n"
+        "credentials:\n  source: vault\n  vault:\n    addr: http://127.0.0.1:8200\n"
+        "    role_id_env: R\n    secret_id_env: S\n    path: secret/x\n"
+        "modules:\n"
+        "  alpha:\n    type: alpha\n    config:\n      dsn: ${WIRING_TEST_DSN}\n"
+        "  beta:\n    type: beta\n    config: {}\n"
+    )
+    manifest = load_manifest(str(path))
+    # What server.py does before build_server: env plus the manifest's ${VAR} values.
+    configure_value_redaction(manifest_env_var_names(str(path)))
+    _CredModule.seen.clear()
+    with (
+        patch.object(credentials_vault, "VaultCredentialSource", _VaultSource),
+        patch(
+            "scoped_mcp.registry._discover_module_classes",
+            return_value=({"alpha": _AlphaModule, "beta": _BetaModule}, {}),
+        ),
+    ):
+        build_server(agent_ctx, manifest, manifest_path=str(path))
+
+
+def test_vault_modules_receive_only_their_declared_keys(
+    agent_ctx: AgentContext, monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    _build_vault_server(agent_ctx, monkeypatch, tmp_path)
+    assert _CredModule.seen == {
+        "alpha": {"alpha_token": _VAULT_BUNDLE["alpha_token"]},
+        "beta": {"beta_token": _VAULT_BUNDLE["beta_token"]},
+    }
+
+
+def test_module_credentials_join_the_env_manifest_and_vault_redaction_set(
+    agent_ctx: AgentContext, monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    """Resolving a module's credentials adds to the set; it must not replace it."""
+    from scoped_mcp.audit import _redact_string
+
+    _build_vault_server(agent_ctx, monkeypatch, tmp_path)
+    assert _CredModule.seen, "no module was built with credentials"
+    for secret in (
+        _ENV_SECRET,
+        _MANIFEST_VAR_SECRET,
+        _VAULT_BUNDLE["signing_private_key"],
+        _VAULT_BUNDLE["alpha_token"],
+        _VAULT_BUNDLE["beta_token"],
+    ):
+        assert secret not in _redact_string(f"leaked {secret} here"), secret
+
+
+# ── the module lifespan's Vault branch ───────────────────────────────────────
+# Every _make_module_lifespan test omitted vault_source. Dropping start_renewal() or the
+# health-change callback survived, and the health file then read healthy past expiry.
+
+
+class _StubVaultSource:
+    def __init__(self) -> None:
+        self.callback: Any = None
+        self.renewals = 0
+        self.closed = False
+        self.health = {"token_healthy": True, "consecutive_failures": 0, "reauth_enabled": True}
+
+    def set_health_change_callback(self, cb: Any) -> None:
+        self.callback = cb
+
+    async def start_renewal(self) -> None:
+        self.renewals += 1
+
+    def credential_health(self) -> dict:
+        return dict(self.health)
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+async def test_lifespan_starts_vault_renewal_and_reports_health_edges(
+    agent_ctx: AgentContext, monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    import json
+
+    from scoped_mcp.registry import _make_module_lifespan
+
+    health_file = tmp_path / "health.json"
+    monkeypatch.setenv("SCOPED_MCP_HEALTH_FILE", str(health_file))
+    sent: list[tuple[str, dict]] = []
+
+    async def _record(event: str, detail: dict) -> bool:
+        sent.append((event, detail))
+        return True
+
+    monkeypatch.setattr(ops_alert, "send_ops_alert", _record)
+    source = _StubVaultSource()
+    module = _WiringModule(agent_ctx=agent_ctx, credentials={}, config={})
+    lifespan = _make_module_lifespan(
+        [("mod", module)], vault_source=source, module_health={}, agent_ctx=agent_ctx
+    )
+
+    async with lifespan(None):
+        assert source.renewals == 1, "start_renewal() was not called"
+        assert source.callback is not None, "no credential-health callback was registered"
+
+        degraded = {"token_healthy": False, "consecutive_failures": 3, "reauth_enabled": True}
+        await source.callback(degraded)
+        written = json.loads(health_file.read_text())
+        assert written["healthy"] is False
+        assert sent[-1][0] == "vault_credentials_degraded"
+        assert sent[-1][1]["agent_id"] == agent_ctx.agent_id
+
+        await source.callback({**degraded, "token_healthy": True, "consecutive_failures": 0})
+        assert json.loads(health_file.read_text())["healthy"] is True
+        assert sent[-1][0] == "vault_credentials_recovered"
+
+    assert source.closed

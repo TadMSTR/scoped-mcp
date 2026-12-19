@@ -169,6 +169,11 @@ _SENSITIVE_SUFFIXES = (
     "_PASSPHRASE",
     "_PASSWD",
     "_APIKEY",
+    # Header families: Proxy-Authorization, X-Forwarded-Authorization, Set-Cookie,
+    # X-Session-Cookie. A `Basic <b64>` value matches no value pattern, so the name is
+    # the only guard (#1759).
+    "_AUTHORIZATION",
+    "_COOKIE",
 )
 # Suffixes that also match glued on, with no separator: PGPASSWORD, MYSQLPASSWD,
 # REDIS_REQUIREPASS. Bare PWD/PASS are left out: PWD is usually a working directory, and
@@ -177,7 +182,11 @@ _GLUED_SENSITIVE_SUFFIXES = ("PASSWORD", "PASSWD", "REQUIREPASS")
 _SENSITIVE_KEYS = frozenset(
     {
         "authorization",
+        "auth",
         "cookie",
+        "cookies",
+        "credential",
+        "credentials",
         "session",
         "bearer",
         "password",

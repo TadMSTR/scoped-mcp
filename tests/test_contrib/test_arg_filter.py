@@ -6,6 +6,7 @@ import base64
 import urllib.parse
 
 import pytest
+import structlog
 
 from scoped_mcp.contrib.arg_filter import ArgumentFilterMiddleware
 from scoped_mcp.exceptions import ConfigError
@@ -34,18 +35,30 @@ async def test_block_pattern_in_plain_text() -> None:
 
 
 @pytest.mark.asyncio
-async def test_warn_lets_call_through(caplog: pytest.LogCaptureFixture) -> None:
+async def test_warn_lets_call_through() -> None:
+    """A warn rule passes the call and logs the field name, never the value.
+
+    Read through structlog.testing.capture_logs(): caplog never receives structlog's
+    default output, so a caplog read here would pass whatever was logged.
+    """
     mw = ArgumentFilterMiddleware(
         rules=[{"name": "warn-creds", "pattern": "password", "fields": ["*"], "action": "warn"}],
         agent_id="a1",
     )
-    result = await mw(
-        agent_ctx=None,
-        tool_name="filesystem_write_file",
-        kwargs={"text": "my password"},
-        call_next=_passthrough,
-    )
+    secret = "my password is warn-value-must-not-log"
+    with structlog.testing.capture_logs() as logs:
+        result = await mw(
+            agent_ctx=None,
+            tool_name="filesystem_write_file",
+            kwargs={"text": secret},
+            call_next=_passthrough,
+        )
     assert result == "OK"
+    warned = [e for e in logs if e["event"] == "argument_filter_warning"]
+    assert len(warned) == 1
+    assert warned[0]["field_name"] == "text"
+    assert warned[0]["filter_name"] == "warn-creds"
+    assert "warn-value-must-not-log" not in repr(logs)
 
 
 @pytest.mark.asyncio
@@ -232,23 +245,31 @@ async def test_block_evaluated_before_warn() -> None:
 
 
 @pytest.mark.asyncio
-async def test_value_never_appears_in_log(caplog: pytest.LogCaptureFixture) -> None:
+async def test_value_never_appears_in_log() -> None:
     """Block log entry must contain field name and rule name, but never the
-    matched value — preserves audit log redaction guarantees."""
+    matched value — preserves audit log redaction guarantees.
+
+    Read through structlog.testing.capture_logs(), as tests/test_audit.py does. The
+    earlier caplog read never received structlog's default output, so it passed even
+    when the value was logged as the field name.
+    """
     mw = ArgumentFilterMiddleware(
         rules=[{"name": "creds", "pattern": "password", "fields": ["*"], "action": "block"}],
         agent_id="a1",
     )
     secret = "hunter2-do-not-log-this-anywhere"
-    with pytest.raises(ConfigError):
+    with structlog.testing.capture_logs() as logs, pytest.raises(ConfigError):
         await mw(
             agent_ctx=None,
             tool_name="some_tool",
             kwargs={"text": f"my password is {secret}"},
             call_next=_passthrough,
         )
-    log_text = " ".join(r.getMessage() for r in caplog.records)
-    assert secret not in log_text
+    blocked = [e for e in logs if e["event"] == "argument_filter_blocked"]
+    assert len(blocked) == 1
+    assert blocked[0]["field_name"] == "text"
+    assert blocked[0]["filter_name"] == "creds"
+    assert secret not in repr(logs)
 
 
 # ── Construction-time validation ─────────────────────────────────────────────

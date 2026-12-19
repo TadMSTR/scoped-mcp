@@ -929,3 +929,55 @@ async def test_approver_refusal_leaves_the_marker_undecided(key):
     )
     assert rc == hitl_approver.EXIT_REFUSED
     assert set(json.loads(redis.store[f"scoped-mcp:{AGENT}:hitl:issued:{aid}"])) == {"expires_at"}
+
+
+# ── the real _tty_confirm: only an explicit yes signs ────────────────────────
+# Every run() test injected confirm=lambda. `not in ("n", "no")` survived, so Enter at
+# "Approve? [y/N]" would have signed.
+
+
+@pytest.mark.parametrize("answer", ["y\n", "yes\n", " Y \n", "YES\n"])
+def test_tty_confirm_approves_only_an_explicit_yes(monkeypatch, capsys, answer: str) -> None:
+    import io
+
+    from scoped_mcp import hitl_approver
+
+    monkeypatch.setattr(hitl_approver, "open", lambda *a, **k: io.StringIO(answer), raising=False)
+    assert hitl_approver._tty_confirm("Approve? [y/N] ") is True
+    assert "Approve? [y/N] " in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("answer", ["\n", "n\n", "no\n", "yess\n", "ye\n", "", "maybe\n"])
+def test_tty_confirm_refuses_anything_else(monkeypatch, answer: str) -> None:
+    import io
+
+    from scoped_mcp import hitl_approver
+
+    monkeypatch.setattr(hitl_approver, "open", lambda *a, **k: io.StringIO(answer), raising=False)
+    assert hitl_approver._tty_confirm("Approve? [y/N] ") is False
+
+
+def test_tty_confirm_refuses_when_the_tty_cannot_open(monkeypatch) -> None:
+    from scoped_mcp import hitl_approver
+
+    def _no_tty(*a, **k):
+        raise OSError("no controlling terminal")
+
+    monkeypatch.setattr(hitl_approver, "open", _no_tty, raising=False)
+    assert hitl_approver._tty_confirm("Approve? [y/N] ") is False
+
+
+def test_tty_confirm_reads_the_controlling_terminal(monkeypatch) -> None:
+    import io
+
+    from scoped_mcp import hitl_approver
+
+    opened: list = []
+
+    def _open(path, *a, **k):
+        opened.append(path)
+        return io.StringIO("y\n")
+
+    monkeypatch.setattr(hitl_approver, "open", _open, raising=False)
+    hitl_approver._tty_confirm("? ")
+    assert opened == ["/dev/tty"]
