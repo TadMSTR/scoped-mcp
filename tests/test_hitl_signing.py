@@ -981,3 +981,36 @@ def test_tty_confirm_reads_the_controlling_terminal(monkeypatch) -> None:
     monkeypatch.setattr(hitl_approver, "open", _open, raising=False)
     hitl_approver._tty_confirm("? ")
     assert opened == ["/dev/tty"]
+
+
+# ── the approver shows the structure under a secret-looking key ──────────────
+# 1.25.0 adds `auth` and `credentials` to the secret-looking names, and those often hold
+# a dict. Hiding the whole dict would hide what is signed (`role: admin`) behind one
+# digest. A container under such a key is shown member by member; only a scalar under a
+# secret-looking name is hidden, and a list inherits its parent's name.
+
+
+def _render_args(arguments: dict) -> str:
+    rec = {"agent_id": AGENT, "tool": TOOL, "approval_id": "a.b", "arguments": arguments}
+    return hitl_approver.render_request(rec)
+
+
+@pytest.mark.parametrize("key", ["auth", "credentials", "token", "Proxy-Authorization"])
+def test_render_shows_a_dict_under_a_secret_looking_key_member_by_member(key: str) -> None:
+    out = _render_args({key: {"role": "admin", "password": "hunter2-hidden", "verify": False}})
+    assert '"role": "admin"' in out
+    assert '"verify": false' in out
+    assert "hunter2-hidden" not in out
+    assert "<hidden: " in out
+
+
+@pytest.mark.parametrize("key", ["auth", "credentials", "apiKey"])
+def test_render_hides_each_scalar_in_a_list_under_a_secret_looking_key(key: str) -> None:
+    out = _render_args({key: ["first-secret-value", "second-secret-value"]})
+    assert "first-secret-value" not in out and "second-secret-value" not in out
+    assert out.count("<hidden: ") == 2
+
+
+def test_render_still_hides_a_scalar_under_a_new_secret_looking_key() -> None:
+    out = _render_args({"auth": "Basic dXNlcjpwYXNz", "credentials": "plain-credential"})
+    assert "dXNlcjpwYXNz" not in out and "plain-credential" not in out

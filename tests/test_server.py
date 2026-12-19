@@ -552,12 +552,13 @@ def test_build_middleware_passes_rate_limit_and_filter_config(monkeypatch) -> No
 def test_run_serve_redacts_values_behind_manifest_var_names(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    import secrets
     from unittest.mock import patch
 
     from scoped_mcp import server as server_mod
     from scoped_mcp.audit import _redact_string
 
-    secret = "hv-W3eR5tY7uI9oP1aS"  # gitleaks:allow
+    secret = f"hv-{secrets.token_hex(10)}"  # made at run time: no literal to exempt
     monkeypatch.setenv("UPSTREAM_HEADER_VALUE", secret)
     monkeypatch.setenv("AGENT_ID", "dev")
     monkeypatch.setenv("AGENT_TYPE", "research")

@@ -27,6 +27,11 @@ plus two redaction and filter fixes. From a code review of 1.24.0.
   `credential` and `credentials` were logged verbatim in tool arguments, in the HITL
   approval summary and on stderr. The same names now also select environment values for
   by-value redaction.
+- **`scoped-mcp-approve` shows the structure under a secret-looking key.** A dict or list
+  under such a key used to be hidden whole, so `auth: {"role": "admin", ...}` showed
+  only a digest of what was about to be signed. Its members are now shown one by one:
+  a dict's by their own keys, a list's under the list's key. Only scalar values under a
+  secret-looking name are hidden.
 
 ### Tests
 - The HTTP transport's bearer verifier reaching the server, checked end to end, and the

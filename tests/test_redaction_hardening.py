@@ -400,12 +400,14 @@ def test_top_level_key_name_is_redacted_in_the_rendered_line(tmp_path: pathlib.P
 
 
 def test_add_redaction_values_keeps_env_manifest_and_vault_values() -> None:
+    import secrets
+
     from scoped_mcp.audit import _redact_string, add_redaction_values, configure_value_redaction
 
-    env_secret = "re-T6yU8iO0pA2sD4fG"  # gitleaks:allow
-    manifest_secret = "rm-H1jK3lZ5xC7vB9nM"  # gitleaks:allow
-    vault_secret = "rv-Q2wE4rT6yU8iO0pA"  # gitleaks:allow
-    module_secret = "rc-Z9xC7vB5nM3lK1jH"  # gitleaks:allow
+    # Made at run time, so no literal needs a scanner exemption.
+    env_secret, manifest_secret, vault_secret, module_secret = (
+        f"{p}-{secrets.token_hex(10)}" for p in ("re", "rm", "rv", "rc")
+    )
     try:
         configure_value_redaction(
             ["MANIFEST_REFERENCED"],
@@ -470,7 +472,7 @@ _HEADER_FAMILY_PLAIN = [
 
 @pytest.mark.parametrize("name", _HEADER_FAMILY_NAMES)
 def test_header_family_and_bare_credential_names_are_sensitive(name: str) -> None:
-    basic = "Basic dXNlcjpodW50ZXIyLXBsYWlu"  # gitleaks:allow
+    basic = "Basic dXNlcjpodW50ZXIyLXBsYWlu"
     assert _key_looks_sensitive(name)
     assert _sanitize_value({name: basic}) == {name: "<redacted>"}
 

@@ -18,8 +18,9 @@ What it does on approve:
    proves nothing by itself; what is displayed and what is signed must both be
    derived from the same arguments.
 3. Shows agent, tool and those arguments — nothing truncated or pattern-redacted,
-   values under secret-looking keys replaced by their length and a digest prefix
-   (hidden, but still distinguishable), and every control or non-ASCII character
+   scalar values under secret-looking keys replaced by their length and a digest prefix
+   (hidden, but still distinguishable; a dict or list under such a key is shown member
+   by member), and every control or non-ASCII character
    escaped so the text cannot redraw the terminal — and asks ``Approve? [y/N]``.
 4. On ``y``: claims the pending record (atomically), signs the statement and
    writes it as the pre-approval token, valid for at most 120 s.
@@ -133,13 +134,18 @@ def _display_value(value: Any, key: str = "") -> Any:
     prefix, so two different hidden values never look identical. A bool is shown: it is
     never a secret, and a toggle such as ``skipAuth: true`` is what the operator most
     needs to read.
+
+    A container under a secret-looking key is shown member by member, never hidden
+    whole: ``auth: {"role": "admin", "password": ...}`` shows the role and hides the
+    password. A dict's members are judged by their own keys; a list's members take the
+    list's key, so a list of tokens stays hidden item by item.
     """
-    if key and _key_looks_sensitive(key) and not isinstance(value, bool):
-        return _fingerprint(value)
     if isinstance(value, dict):
         return {k: _display_value(v, k) for k, v in value.items()}
     if isinstance(value, list):
-        return [_display_value(v) for v in value]
+        return [_display_value(v, key) for v in value]
+    if key and _key_looks_sensitive(key) and not isinstance(value, bool):
+        return _fingerprint(value)
     return value
 
 

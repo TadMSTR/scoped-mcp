@@ -1239,7 +1239,7 @@ async def test_signing_off_token_for_args_a_refuses_args_b() -> None:
 # No test read notifier.calls[0]["arguments_summary"]: passing raw kwargs to the
 # notifier (ntfy, webhook, Matrix) survived. Both log call sites carry it too.
 
-_CRED_SHAPED = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"  # gitleaks:allow
+_CRED_SHAPED = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
 _HEX32 = "0123456789abcdef0123456789abcdef"
 
 

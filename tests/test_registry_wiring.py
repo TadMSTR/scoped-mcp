@@ -321,13 +321,21 @@ def test_build_server_signing_off_accepts_unsigned_http_approve(
 # The only Vault build_server test used a module with no credentials, so the
 # filter_vault_credentials call and the add_redaction_values merge were never reached.
 
+
+def _fake_secret(prefix: str) -> str:
+    """A secret-shaped value made at import time, so no literal needs a scanner exemption."""
+    import secrets
+
+    return f"{prefix}-{secrets.token_hex(10)}"
+
+
 _VAULT_BUNDLE = {
-    "alpha_token": "va-Q7mZ4kP9wX2rT8nL",  # gitleaks:allow
-    "beta_token": "vb-J3hY6uE1sD5fG0cV",  # gitleaks:allow
-    "signing_private_key": "vs-N8bM2qW4eR6tY1uI",  # gitleaks:allow
+    "alpha_token": _fake_secret("va"),
+    "beta_token": _fake_secret("vb"),
+    "signing_private_key": _fake_secret("vs"),
 }
-_ENV_SECRET = "ve-K5lP0oA9sZ3xC7vB"  # gitleaks:allow
-_MANIFEST_VAR_SECRET = "vm-F2gH4jK6lM8nB0vC"  # gitleaks:allow
+_ENV_SECRET = _fake_secret("ve")
+_MANIFEST_VAR_SECRET = _fake_secret("vm")
 
 
 class _CredModule(ToolModule):
