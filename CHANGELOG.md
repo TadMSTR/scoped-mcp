@@ -5,6 +5,59 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.26.0] — unreleased
+
+Session attribution bound to the dispatcher's launch record, two operational fixes in
+startup and Vault renewal, and tests for self-heal, error screening, the Vault re-auth
+gate and ops-alert delivery. From a code review of 1.25.0.
+
+### Changed
+- **A forwarded run id is attributed only when the launch record binds it.** The broker
+  reads `<launch_records_dir>/<AGENT_ID>-<task_id[:8]>.json` and accepts the presented
+  `X-Forge-Run-Id`/`X-Forge-Task-Id` only when the record's `agent`, `run_id` and
+  `task_id` match the broker's agent and both ids. Before, the first agent to present a
+  run id became that run's owner. A call that isn't bound (no task id, no record, an
+  unreadable, non-regular, oversized or malformed record, or a mismatch) is attributed to
+  nothing, as an interactive session is, and the broker logs `session_attribution_unbound`
+  once per run with a reason code. A missing record is re-read at most once a second, since
+  the dispatcher writes it just after starting the session. Attribution stays fail-open.
+- **New optional manifest setting `session.launch_records_dir`**, default
+  `~/.claude/comms/artifacts/task-launches`. It must be an absolute or `~` path.
+- **The audit record, the OTel span and the forwarded identity headers share one verdict.**
+  Each used to read the request headers itself, so they recorded a run id that the session
+  registry had refused for the same call. They now carry `run_id`/`task_id` only when the
+  call was bound, and, with the registry enabled, only when its owner check accepted the
+  id. A run id without its task id is no longer recorded anywhere.
+- **Run ids are compared and stored in lower case.**
+- **Vault renewal retries after a failure.** A failed renewal used to wait another 2/3 of
+  the lease, so one transient failure let the token expire. It now retries after 30 s,
+  doubling to 300 s and never sleeping past half the time the token has left. The normal
+  renewal keeps its 2/3-lease interval with a 60 s floor, and never sleeps past the
+  estimated expiry. A token past its estimated expiry reads `token_healthy: false`,
+  whatever the failure count, and the health-change callback fires on that edge.
+
+### Fixed
+- **A malformed loopback URL no longer stops the broker.** An out-of-range or non-numeric
+  port, or a host label too long for IDNA, in one module's `url` raised from the startup
+  dependency gate, outside the per-module error handling, so the whole broker failed to
+  start. Such a URL now reads as "not ready", that module is `failed_init`, and the rest
+  load. The URL-redaction helper for the gate's log lines no longer raises on the same
+  input.
+
+### Tests
+- The binding's accepted and refused cases, including links, FIFOs, oversized and
+  malformed records, a record written after the first call, case changes, and one agent
+  presenting another agent's run id first; the shared verdict through the real middleware
+  order; and the run and task ids read from real HTTP request headers.
+- Self-heal: retry backoff growth and the permanent-failure jump, and `close()` cancelling
+  the retry task (and the Vault renewal task) rather than only clearing its reference.
+- Module `startup()` errors, on first start and on a self-heal retry, are screened before
+  they reach `scoped_mcp_status`; a recovered instance carries its manifest key.
+- The Vault re-auth opt-in: no login when it is off, one login when it is on.
+- Ops alerts: a 401, 403 or 500 from Matrix falls back to ntfy, and from ntfy reports the
+  alert as not delivered.
+- `scoped-mcp-approve`'s plain-value check rejects a value with a trailing newline.
+
 ## [1.25.0] — 2026-12-19
 
 Tests for the HITL path and the server and registry wiring, where a one-line regression

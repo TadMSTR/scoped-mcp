@@ -13,7 +13,13 @@ Startup flow:
 
 Background renewal + self-heal:
   - start_renewal() starts an asyncio.Task that sleeps 2/3 of the token TTL
-  - On renewal failure the error is logged; on 3 consecutive failures → critical log
+    (at least 60 s, and never past the estimated expiry)
+  - On renewal failure the error is logged and the renewal is retried on a short
+    backoff (30 s doubling to 300 s, and at most half the time the token has
+    left), so one transient failure cannot let the token expire; on 3
+    consecutive failures → critical log
+  - The token reads unhealthy once its estimated expiry has passed, whatever the
+    failure count
   - L1 self-heal: when re-auth is enabled (SCOPED_MCP_VAULT_REAUTH=1) and the
     failure is a permission/403 class or the failure streak has crossed the
     critical threshold, a fresh AppRole login mints a new token. This covers the
@@ -54,6 +60,14 @@ except ImportError as _e:
 
 _log = structlog.get_logger("ops")
 _MAX_RENEWAL_FAILURES = 3
+
+# Renewal schedule. Normal path: 2/3 of the lease, at least 60 s. After a failure:
+# 30 s doubling to 300 s, and never more than half the time left on the token, so
+# retries get denser as expiry approaches instead of sleeping past it.
+_RENEW_FLOOR_SECONDS = 60
+_RETRY_BASE_SECONDS = 30
+_RETRY_MAX_SECONDS = 300
+_MIN_SLEEP_SECONDS = 1
 
 # Values of SCOPED_MCP_VAULT_REAUTH that enable L1 self-heal re-login.
 _REAUTH_TRUTHY = frozenset({"1", "true", "yes", "on"})
@@ -176,13 +190,14 @@ class VaultCredentialSource:
         scoped_mcp_status, the health file, and the unauthenticated /health route.
         """
         seconds_to_expiry: int | None = None
-        if self._last_renewal_ok_ts is not None:
-            seconds_to_expiry = int(
-                self._last_renewal_ok_ts + self._token_lease_duration - time.time()
-            )
+        remaining = self._seconds_to_expiry()
+        if remaining is not None:
+            seconds_to_expiry = int(remaining)
         return {
             "source": "vault",
-            "token_healthy": self._token_healthy,
+            # The recorded flag can lag the clock between renewal attempts; an
+            # expired token is never reported healthy.
+            "token_healthy": self._token_healthy and not self._expired(),
             "consecutive_failures": self._consecutive_failures,
             "last_renewal_ok_ts": self._last_renewal_ok_ts,
             "last_reauth_ts": self._last_reauth_ts,
@@ -258,11 +273,44 @@ class VaultCredentialSource:
         except hvac.exceptions.VaultError as e:
             raise CredentialError(f"Failed to read Vault secret at {self._path!r}: {e}") from e
 
+    def _seconds_to_expiry(self) -> float | None:
+        """Estimated seconds until the token expires, or None before any login."""
+        if self._last_renewal_ok_ts is None:
+            return None
+        return self._last_renewal_ok_ts + self._token_lease_duration - time.time()
+
+    def _expired(self) -> bool:
+        remaining = self._seconds_to_expiry()
+        return remaining is not None and remaining <= 0
+
+    def _next_sleep(self) -> float:
+        """Seconds until the next renewal attempt.
+
+        Normal path: 2/3 of the lease, at least 60 s. After a failure: a short
+        backoff, at most half the time the token has left. Neither ever sleeps past
+        the estimated expiry while the token is still live. Past expiry renew-self
+        cannot succeed, so attempts continue on the capped backoff (they are what
+        drives re-auth and the health transition).
+        """
+        if self._consecutive_failures == 0:
+            sleep = float(max(_RENEW_FLOOR_SECONDS, (self._token_lease_duration * 2) // 3))
+            cap_fraction = 1.0
+        else:
+            sleep = float(
+                min(
+                    _RETRY_BASE_SECONDS * 2 ** (self._consecutive_failures - 1),
+                    _RETRY_MAX_SECONDS,
+                )
+            )
+            cap_fraction = 0.5
+        remaining = self._seconds_to_expiry()
+        if remaining is not None and remaining > 0:
+            sleep = min(sleep, remaining * cap_fraction)
+        return max(sleep, _MIN_SLEEP_SECONDS)
+
     async def _renewal_loop(self) -> None:
         while True:
-            # Sleep 2/3 of current lease duration before renewing
-            sleep_seconds = max(60, (self._token_lease_duration * 2) // 3)
-            await asyncio.sleep(sleep_seconds)
+            await asyncio.sleep(self._next_sleep())
             await self._renew_once()
 
     async def _renew_once(self) -> None:
@@ -294,8 +342,11 @@ class VaultCredentialSource:
             if self._reauth_enabled and self._should_attempt_reauth(e):
                 await self._attempt_reauth(e)
 
-        # Recompute health and fire the transition callback at most once per edge.
-        self._token_healthy = self._consecutive_failures < _MAX_RENEWAL_FAILURES
+        # Recompute health and fire the transition callback at most once per edge. A
+        # token past its estimated expiry is unhealthy however few failures it took.
+        self._token_healthy = (
+            self._consecutive_failures < _MAX_RENEWAL_FAILURES and not self._expired()
+        )
         if self._token_healthy != was_healthy:
             await self._notify_health_change()
 

@@ -942,3 +942,127 @@ def test_classify_failure_splits_transient_from_permanent() -> None:
     assert classify_failure(TimeoutError("timed out")) == "transient"
     assert classify_failure(ValueError("missing required config field")) == "permanent"
     assert classify_failure(ImportError("no module named x")) == "permanent"
+
+
+# ── scoped-mcp-hardening part 4: H1-H3 ────────────────────────────────────────
+
+
+class _NoUrlModule(ToolModule):
+    """A healthy module beside the broken one: it must keep loading."""
+
+    name = "no-url"
+    scoping = None
+    required_credentials: ClassVar[list[str]] = []
+    optional_credentials: ClassVar[list[str]] = []
+
+    @tool(mode="read")
+    async def ok(self) -> str:
+        return "ok"
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://127.0.0.1:99999/mcp",  # port out of range
+        "http://localhost:8o82/mcp",  # non-numeric port
+        "http://" + "a" * 64 + ".localhost:8082/mcp",  # IDNA refuses a label over 63
+    ],
+)
+def test_a_malformed_loopback_url_fails_only_its_own_module(
+    agent_ctx: AgentContext, monkeypatch: pytest.MonkeyPatch, url: str
+) -> None:
+    """H1 (2a9b3633b0c21c97): the dependency gate raised outside the per-module try, so
+    one module's config typo stopped build_server and PM2 restart-looped the broker."""
+    _capture_alerts(monkeypatch)
+    manifest = Manifest.model_validate(
+        {
+            "agent_type": "test",
+            "modules": {
+                "bad": {"type": "dependent", "mode": "read", "config": {"url": url}},
+                "good": {"type": "no-url", "mode": "read", "config": {}},
+            },
+        }
+    )
+    with patch(
+        "scoped_mcp.registry._discover_module_classes",
+        return_value=({"dependent": _DependentModule, "no-url": _NoUrlModule}, {}),
+    ):
+        server = build_server(agent_ctx, manifest)
+
+    async def _status() -> dict:
+        from fastmcp import Client
+
+        async with Client(server) as client:
+            return (await client.call_tool("scoped_mcp_status", {})).data
+
+    modules = asyncio.run(_status())["modules"]
+    assert modules["bad"]["status"] == "failed_init"
+    assert modules["good"]["status"] == "running"
+    assert "good_ok" in _tool_names(server)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://127.0.0.1:99999/mcp",
+        "http://localhost:8o82/mcp",
+        "http://" + "a" * 64 + ".localhost:8082/mcp",
+    ],
+)
+def test_await_dependency_ready_reads_a_malformed_url_as_not_ready(url: str) -> None:
+    ready, elapsed = await_dependency_ready(url, timeout=5.0, interval=0.05)
+    assert ready is False
+    assert elapsed < 1.0, "a URL that can never connect must not burn the wait budget"
+
+
+def test_redact_url_survives_a_malformed_port() -> None:
+    """e80156d7ca2a54e5: the log helper raised on the same input the gate did."""
+    assert redact_url("http://u:secret@127.0.0.1:99999/mcp?k=v") == "http://127.0.0.1/mcp"
+    assert redact_url("http://localhost:8o82/mcp") == "http://localhost/mcp"
+
+
+@pytest.mark.asyncio
+async def test_retry_backoff_doubles_then_caps_and_permanent_jumps_to_the_cap() -> None:
+    """H2 (98ce6367a7165158): the doubling and the permanent-failure jump are both
+    pinned. Without the jump a config error retries every base_delay forever."""
+    failure: list[Exception] = [ConnectionError("refused")]
+
+    async def _retry(name: str) -> None:
+        raise failure[0]
+
+    health = {"m": {"status": "failed_init", "error": "ConnectionError: refused"}}
+    healer = ModuleSelfHealer(_retry, health, base_delay=5.0, max_delay=60.0)
+    healer._delays["m"] = 5.0
+    seen = []
+    for _ in range(5):
+        await healer._attempt("m")
+        seen.append(healer._delays["m"])
+    assert seen == [10.0, 20.0, 40.0, 60.0, 60.0]
+
+    healer._delays["m"] = 5.0
+    failure[0] = ValueError("missing required config field")
+    await healer._attempt("m")
+    assert healer._delays["m"] == 60.0
+
+
+@pytest.mark.asyncio
+async def test_close_cancels_the_retry_task_itself() -> None:
+    """H3 (e0f2e0288a223955): close() clears _task either way, so assert on the task.
+    Without the cancel the task keeps retrying against torn-down state."""
+    calls: list[float] = []
+
+    async def _retry(name: str) -> None:
+        calls.append(time.monotonic())
+        raise ConnectionError("still down")
+
+    health = {"m": {"status": "failed_init", "error": "ConnectionError: refused"}}
+    healer = ModuleSelfHealer(_retry, health, base_delay=0.01, max_delay=0.01)
+    await healer.start()
+    task = healer._task
+    assert task is not None
+    await asyncio.sleep(0.05)
+    await healer.close()
+    assert task.cancelled()
+    after = len(calls)
+    await asyncio.sleep(0.1)
+    assert len(calls) == after, "the retry callable ran after close()"

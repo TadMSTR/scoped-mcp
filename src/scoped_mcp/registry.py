@@ -1308,8 +1308,10 @@ def build_server(
         class_name = _resolve_class_name(module_name, module_cfg)
         module_cls = available[class_name]
         ops.info("loading_module", module=module_name, class_name=class_name, mode=module_cfg.mode)
-        _gate_local_dependency(module_name, module_cfg, ops, gate_budget)
         try:
+            # Inside the per-module try: anything the gate raises makes this module
+            # failed_init and leaves every other module to load.
+            _gate_local_dependency(module_name, module_cfg, ops, gate_budget)
             credentials = _resolve_module_credentials(
                 module_cls, manifest, vault_bundle=vault_bundle
             )

@@ -441,3 +441,202 @@ async def test_health_callback_exception_never_propagates(
         await src._renew_once()  # must not raise despite the bad callback
 
     assert src._token_healthy is False
+
+
+# ── scoped-mcp-hardening part 4: V1 (renewal retry), V2 (re-auth gate) ───────
+
+
+class _StopLoop(Exception):
+    pass
+
+
+def _drive_renewal(
+    monkeypatch: pytest.MonkeyPatch,
+    src: VaultCredentialSource,
+    *,
+    until: float,
+    renew: MagicMock,
+) -> tuple[list[float], list[dict]]:
+    """Run the real _renewal_loop on a fake clock until it reaches ``until``.
+
+    asyncio.sleep advances the clock instead of waiting; time.time reads it. Returns
+    each sleep and a health snapshot taken after every renewal attempt.
+    """
+    import hvac
+
+    from scoped_mcp import credentials_vault as cv
+
+    clock = [1000.0]
+    src._last_renewal_ok_ts = clock[0]
+    src._token_lease_duration = 3600
+    client = hvac.Client(url="https://vault.example.com")
+    client.auth.token.renew_self = renew
+    src._client = client
+    sleeps: list[float] = []
+    snapshots: list[dict] = []
+    real_renew_once = src._renew_once
+
+    async def fake_sleep(seconds: float) -> None:
+        if clock[0] + seconds > until:
+            raise _StopLoop
+        sleeps.append(seconds)
+        clock[0] += seconds
+
+    async def renew_once_then_snapshot() -> None:
+        await real_renew_once()
+        snapshots.append({**src.credential_health(), "now": clock[0]})
+
+    monkeypatch.setattr(cv.time, "time", lambda: clock[0])
+    monkeypatch.setattr(cv.asyncio, "sleep", fake_sleep)
+    monkeypatch.setattr(src, "_renew_once", renew_once_then_snapshot)
+
+    async def run() -> None:
+        with pytest.raises(_StopLoop):
+            await src._renewal_loop()
+
+    asyncio.run(run())
+    return sleeps, snapshots
+
+
+def test_a_failed_renewal_is_retried_well_before_the_lease_ends(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """V1 (8baab13a2d5fadae): one failure at 2/3 of a 3600 s lease used to wait another
+    2400 s, so the token expired at 3600 s while health still read healthy."""
+    src = _make_source(monkeypatch)
+    renew = MagicMock(side_effect=[RuntimeError("blip"), {"auth": {"lease_duration": 3600}}])
+    sleeps, snapshots = _drive_renewal(monkeypatch, src, until=1000 + 3600, renew=renew)
+    assert sleeps[0] == 2400
+    assert sum(sleeps[:2]) < 3000, "the retry after a failure must come well before expiry"
+    # The retry succeeded: the token is renewed and healthy, the streak reset.
+    assert snapshots[1]["token_healthy"] is True
+    assert snapshots[1]["consecutive_failures"] == 0
+    assert renew.call_count == 2
+
+
+def test_retries_never_sleep_past_expiry_and_expiry_reads_unhealthy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    src = _make_source(monkeypatch)
+    edges: list[bool] = []
+
+    async def _cb(health: dict) -> None:
+        edges.append(health["token_healthy"])
+
+    src.set_health_change_callback(_cb)
+    expiry = 1000 + 3600
+    _, snapshots = _drive_renewal(
+        monkeypatch, src, until=expiry + 900, renew=MagicMock(side_effect=RuntimeError("down"))
+    )
+    before = [s for s in snapshots if s["now"] < expiry]
+    after = [s for s in snapshots if s["now"] >= expiry]
+    assert before and after
+    # Attempts keep coming while the token is live, the last one close to expiry.
+    assert expiry - before[-1]["now"] <= 60
+    for snap in snapshots:
+        if snap["seconds_to_expiry_est"] is not None and snap["seconds_to_expiry_est"] <= 0:
+            assert snap["token_healthy"] is False, snap
+    # One degraded edge, however many failures followed it.
+    assert edges == [False]
+
+
+def test_credential_health_never_reports_an_expired_token_healthy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Between attempts the recorded flag can lag the clock; the snapshot cannot."""
+    from scoped_mcp import credentials_vault as cv
+
+    src = _make_source(monkeypatch)
+    src._last_renewal_ok_ts = 1000.0
+    src._token_lease_duration = 3600
+    monkeypatch.setattr(cv.time, "time", lambda: 1000.0 + 3601)
+    health = src.credential_health()
+    assert health["seconds_to_expiry_est"] <= 0
+    assert health["token_healthy"] is False
+
+
+def test_one_success_resets_the_streak_and_the_schedule(monkeypatch: pytest.MonkeyPatch) -> None:
+    src = _make_source(monkeypatch)
+    edges: list[bool] = []
+
+    async def _cb(health: dict) -> None:
+        edges.append(health["token_healthy"])
+
+    src.set_health_change_callback(_cb)
+    expiry = 1000 + 3600
+    vault_back = [False]
+
+    def renew_self() -> dict:
+        # Vault is down until 300 s past expiry, then answers every renewal.
+        remaining = src._seconds_to_expiry()
+        if not vault_back[0] and remaining is not None and remaining < -300:
+            vault_back[0] = True
+        if vault_back[0]:
+            return {"auth": {"lease_duration": 3600}}
+        raise RuntimeError("down")
+
+    sleeps, snapshots = _drive_renewal(
+        monkeypatch, src, until=expiry + 2400 + 600, renew=MagicMock(side_effect=renew_self)
+    )
+    recovered = [s for s in snapshots if s["consecutive_failures"] == 0]
+    assert recovered, "never recovered"
+    assert recovered[0]["token_healthy"] is True
+    assert edges == [False, True]
+    # Back on the normal schedule: 2/3 of the renewed lease.
+    assert sleeps[-1] == 2400
+
+
+# V2 (e961c2f67448c603): re-login burns a single-use secret_id, so it is opt-in. The
+# disabled tests asserted only health, so deleting the gate survived, and under that
+# mutant the suite sent the test secret_id to vault.example.com. These assert on the login.
+
+
+@pytest.mark.asyncio
+async def test_no_login_after_the_streak_when_reauth_is_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import hvac
+    import hvac.exceptions
+
+    monkeypatch.delenv("SCOPED_MCP_VAULT_REAUTH", raising=False)
+    src = _make_source(monkeypatch)
+    client = hvac.Client(url="https://vault.example.com")
+    client.auth.token.renew_self = MagicMock(side_effect=hvac.exceptions.Forbidden("denied"))
+    src._client = client
+    login_client = MagicMock()
+    with patch("scoped_mcp.credentials_vault.hvac.Client", return_value=login_client) as ctor:
+        for _ in range(_MAX_RENEWAL_FAILURES + 1):
+            await src._renew_once()
+    ctor.assert_not_called()
+    login_client.auth.approle.login.assert_not_called()
+    assert src._last_reauth_ts is None
+
+
+@pytest.mark.asyncio
+async def test_login_runs_once_after_the_streak_when_reauth_is_enabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The positive control for the test above."""
+    import hvac
+
+    src = _make_reauth_source(monkeypatch)
+    client = hvac.Client(url="https://vault.example.com")
+    client.auth.token.renew_self = MagicMock(side_effect=RuntimeError("down"))
+    src._client = client
+    login_client = MagicMock()
+    login_client.auth.approle.login.return_value = {"auth": {"lease_duration": 1200}}
+    with patch("scoped_mcp.credentials_vault.hvac.Client", return_value=login_client):
+        for _ in range(_MAX_RENEWAL_FAILURES):
+            await src._renew_once()
+    login_client.auth.approle.login.assert_called_once()
+    assert src._consecutive_failures == 0
+
+
+@pytest.mark.asyncio
+async def test_close_cancels_the_renewal_task_itself(monkeypatch: pytest.MonkeyPatch) -> None:
+    """close() clears _renewal_task either way, so assert on the task (04d131374b2f11ca)."""
+    src = _make_source(monkeypatch)
+    task = asyncio.create_task(asyncio.sleep(9999))
+    src._renewal_task = task
+    await src.close()
+    assert task.cancelled()
