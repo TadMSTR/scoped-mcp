@@ -945,8 +945,8 @@ def _register_status_tool(
         because the registry is fail-open on purpose.
 
         session_binding counts runs whose forwarded run id the launch record bound
-        (bound_runs, last_bound_at) and runs left unbound, by reason code
-        (unbound_runs). Unbound runs piling up with bound_runs at 0 means no
+        (bound_runs, last_bound_at) and runs that missed at least once, by first
+        reason code (unbound_runs). Misses piling up with bound_runs at 0 means no
         dispatched run is being attributed. It never affects healthy either.
 
         Call this at session start to check for degraded modules before running tasks.

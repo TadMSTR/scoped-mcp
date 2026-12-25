@@ -326,10 +326,15 @@ def bind_run_id(agent_type: str, run_id: str, task_id: str | None) -> str | None
         return miss[1]
     try:
         reason = _check_record(agent_type, run_id, task_id)
-    except Exception:
+    except Exception as exc:
         # Anything unforeseen is a miss like any other, so it is memoised and
         # re-read at most once per MISS_RECHECK_SECONDS rather than on every call.
-        reason = "read_error"
+        # Its own reason code keeps a code fault apart from an I/O error, and the
+        # exception class (never its message) is logged on each re-read.
+        reason = "check_error"
+        _log.warning(
+            "session_binding_check_failed", agent_type=agent_type, error=type(exc).__name__
+        )
     if reason is None:
         global _bound_runs, _last_bound_at
         _misses.pop(key, None)
@@ -360,7 +365,9 @@ def binding_health() -> dict:
 
     ``bound_runs`` counts runs a launch record has bound since the broker started, and
     ``last_bound_at`` is when the latest one bound (epoch seconds, or None).
-    ``unbound_runs`` counts unbound runs by reason code, once per run as logged. Both
+    ``unbound_runs`` counts runs that missed at least once, by their first reason code,
+    once per run as logged: a run whose first call beats its record counts here and,
+    once it binds, in ``bound_runs`` too. Both
     counts are approximate: the memos behind them hold ``_MEMO_MAX`` entries, so a run
     evicted by that many newer runs can count again. A
     broker serving dispatched runs that shows ``unbound_runs`` growing and

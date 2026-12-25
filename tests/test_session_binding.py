@@ -380,18 +380,24 @@ def test_a_deeply_nested_record_is_bad_json_and_its_miss_is_memoised(records, mo
 
 
 def test_an_unforeseen_error_in_the_check_is_a_memoised_miss(records, monkeypatch):
-    """Whatever escapes the record check is a read_error miss, not an exception that
-    skips the memo and re-reads on every call."""
+    """Whatever escapes the record check is a check_error miss, not an exception that
+    skips the memo and re-reads on every call. Its own code keeps a fault in the check
+    apart from an I/O error, and the log names the exception class, never its message."""
     calls = []
 
     def _boom(*a):
         calls.append(a)
-        raise RuntimeError("unexpected")
+        raise RuntimeError("unexpected secret-ish text")
 
     monkeypatch.setattr(session, "_check_record", _boom)
-    assert session.bind_run_id("developer", RUN, TASK) == "read_error"
-    assert session.bind_run_id("developer", RUN, TASK) == "read_error"
+    with structlog.testing.capture_logs() as logs:
+        assert session.bind_run_id("developer", RUN, TASK) == "check_error"
+        assert session.bind_run_id("developer", RUN, TASK) == "check_error"
     assert len(calls) == 1
+    failed = [e for e in logs if e["event"] == "session_binding_check_failed"]
+    assert len(failed) == 1
+    assert failed[0]["error"] == "RuntimeError"
+    assert "unexpected" not in repr(failed[0])
 
 
 def test_the_filesystem_root_as_the_directory_is_not_bad_path(monkeypatch):
@@ -436,6 +442,8 @@ def test_a_record_as_task_dispatcher_writes_it_binds(records):
 
 
 def test_binding_health_counts_bound_and_unbound_runs(records, monkeypatch):
+    monkeypatch.setattr(session.time, "time", lambda: 1_767_000_000.0)
+    monkeypatch.setattr(session.time, "monotonic", lambda: 5.0)
     assert session.binding_health() == {"bound_runs": 0, "last_bound_at": None, "unbound_runs": {}}
     write_record(records, "developer")
     present(monkeypatch)
@@ -450,7 +458,8 @@ def test_binding_health_counts_bound_and_unbound_runs(records, monkeypatch):
     assert session.call_identity("developer") == (None, None)
     health = session.binding_health()
     assert health["bound_runs"] == 1
-    assert isinstance(health["last_bound_at"], float)
+    # Epoch seconds from time.time(), not the monotonic clock bind_run_id also reads.
+    assert health["last_bound_at"] == 1_767_000_000.0
     assert health["unbound_runs"] == {"mismatch": 1, "missing": 1}
 
 

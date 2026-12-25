@@ -102,10 +102,11 @@ never a header) and the two presented ids, compared in lower case. Every other o
 record, a link or any other non-regular file (the read uses `O_NOFOLLOW` and `O_NONBLOCK`), a
 record over 64 KiB, malformed JSON, or a mismatch. The broker logs
 `session_attribution_unbound` once per run with a reason code (`missing`, `eacces`,
-`not_regular`, `read_error`, `too_large`, `bad_json`, `mismatch`, `no_task_id`, `bad_agent`,
-`bad_path`), never the
+`not_regular`, `read_error`, `check_error`, `too_large`, `bad_json`, `mismatch`, `no_task_id`, `bad_agent`,
+`bad_path`; `check_error` is a fault in the check itself, logged with its exception class), never the
 file's contents. `scoped_mcp_status` reports `session_binding`: the runs bound since start, when
-the last one bound, and the unbound runs by reason code. Unbound runs piling up while none binds
+the last one bound, and the runs that missed at least once, by first reason code (a run whose
+first call beats its record counts there and, once it binds, as bound too). Misses piling up while none binds
 means the records directory, its permissions or the dispatcher's record format has drifted. A miss is re-read at most once a second, because the dispatcher writes the
 record just after it starts the session. The audit record, the OTel span and the forwarded
 headers all read the same per-call verdict, so none of them records an id the binding or the

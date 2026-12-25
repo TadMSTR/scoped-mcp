@@ -1061,12 +1061,22 @@ def test_redact_url_survives_a_malformed_port() -> None:
         "http://svc:ab/cd@127.0.0.1:9000/mcp",
         # A numeric password head parses as a valid port; the "@" in the path is the tell.
         "http://svc:1234/cd@127.0.0.1:9000/mcp",
+        # A "?" or "#" ends the authority too, putting the "@" in the query or the
+        # fragment. With a numeric or empty head the port parses, and the username
+        # would be rebuilt as the host.
+        "http://svc:1234?cd@127.0.0.1:9000/mcp",
+        "http://svc:1234#cd@127.0.0.1:9000/mcp",
+        "http://svc:?cd@127.0.0.1:9000/mcp",
+        "http://svc:#cd@127.0.0.1:9000/mcp",
+        "http://localhost:1234?cd@10.0.0.5:9000/mcp",
+        "http://localhost:#cd@10.0.0.5:9000/mcp",
     ],
 )
 def test_redact_url_never_logs_a_password_split_by_a_slash(url) -> None:
     out = redact_url(url)
     assert out == "<unparseable-url>"
     assert "svc" not in out and "cd" not in out
+    assert "1234" not in out and "localhost" not in out
 
 
 @pytest.mark.asyncio

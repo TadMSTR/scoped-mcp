@@ -663,6 +663,38 @@ async def test_scoped_mcp_status_reports_staleness_end_to_end(
     assert "restart" in result.data["manifest_stale_hint"]
 
 
+@pytest.mark.asyncio
+async def test_scoped_mcp_status_reports_session_binding(agent_ctx: AgentContext) -> None:
+    """scoped_mcp_status carries the launch-record binding counters, outside healthy."""
+    from unittest.mock import patch
+
+    from fastmcp import Client
+
+    from scoped_mcp import session
+
+    manifest = Manifest.model_validate(
+        {"agent_type": "test", "modules": {"my-mod": {"type": "mock", "config": {}}}}
+    )
+    with patch(
+        "scoped_mcp.registry._discover_module_classes",
+        return_value=({"mock": _mock_module_cls()}, {}),
+    ):
+        server = build_server(agent_ctx, manifest)
+
+    with patch.object(
+        session,
+        "binding_health",
+        return_value={"bound_runs": 3, "last_bound_at": 1.5, "unbound_runs": {"missing": 2}},
+    ):
+        async with Client(server) as client:
+            result = await client.call_tool("scoped_mcp_status", {})
+    assert result.data["session_binding"] == {
+        "bound_runs": 3,
+        "last_bound_at": 1.5,
+        "unbound_runs": {"missing": 2},
+    }
+
+
 # ── _register_signing_hook_if_available ───────────────────────────────────────
 
 

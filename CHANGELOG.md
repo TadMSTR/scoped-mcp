@@ -19,7 +19,8 @@ gate and ops-alert delivery. From a code review of 1.25.0.
   unreadable, non-regular, oversized or malformed record, or a mismatch) is attributed to
   nothing, as an interactive session is, and the broker logs `session_attribution_unbound`
   once per run with a reason code. `scoped_mcp_status` reports `session_binding`, the runs
-  bound since start, when the last one bound, and the unbound runs by reason, so a broker
+  bound since start, when the last one bound, and the runs that missed at least once, by
+  first reason, so a broker
   that binds nothing is visible. A missing record is re-read at most once a second, since
   the dispatcher writes it just after starting the session. Attribution stays fail-open.
 - **New optional manifest setting `session.launch_records_dir`**, default
@@ -44,8 +45,8 @@ gate and ops-alert delivery. From a code review of 1.25.0.
   dependency gate, outside the per-module error handling, so the whole broker failed to
   start. Such a URL now reads as "not ready", that module is `failed_init`, and the rest
   load. The URL-redaction helper for the gate's log lines no longer raises on the same
-  input, and logs a placeholder instead of a partial URL, since a bad port can be part of a
-  password.
+  input, and logs a placeholder instead of a partial URL when the port does not parse or an
+  `@` follows the authority, since either can mean a password was split.
 
 ### Tests
 - The binding's accepted and refused cases, including links, FIFOs, oversized and
