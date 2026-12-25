@@ -1139,7 +1139,10 @@ async def test_approval_row_carries_the_session_id(monkeypatch) -> None:
     run_id = "11111111-2222-3333-4444-555555555555"
     registry = _install_registry(monkeypatch, _CapturingRegistry())
 
-    async def _attribute(agent_id):
+    seen: list[tuple] = []
+
+    async def _attribute(agent_id, agent_type):
+        seen.append((agent_id, agent_type))
         return run_id
 
     monkeypatch.setattr("scoped_mcp.session.attribute_current_call", _attribute)
@@ -1150,6 +1153,8 @@ async def test_approval_row_carries_the_session_id(monkeypatch) -> None:
 
     assert len(registry.approvals) == 1
     assert registry.approvals[0]["session_id"] == run_id
+    # The launch record binds by agent type; the row is owned by agent id.
+    assert seen == [("a1", "research")]
 
 
 @pytest.mark.asyncio
@@ -1158,7 +1163,7 @@ async def test_unattributable_approval_stores_null_session(monkeypatch) -> None:
     honest value — the row must still be written."""
     registry = _install_registry(monkeypatch, _CapturingRegistry())
 
-    async def _attribute(agent_id):
+    async def _attribute(agent_id, agent_type):
         return None
 
     monkeypatch.setattr("scoped_mcp.session.attribute_current_call", _attribute)
@@ -1178,7 +1183,7 @@ async def test_attribution_failure_does_not_block_the_reject(monkeypatch) -> Non
     not by this table."""
     _install_registry(monkeypatch, _CapturingRegistry())
 
-    async def _boom(agent_id):
+    async def _boom(agent_id, agent_type):
         raise RuntimeError("registry on fire")
 
     monkeypatch.setattr("scoped_mcp.session.attribute_current_call", _boom)

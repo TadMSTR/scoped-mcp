@@ -96,10 +96,11 @@ agent's fresh run id and called first took over that run's attribution. The regi
 guard protected only a row that already existed.
 
 Since v1.26.0 a run id is **bound to the dispatcher's launch record**. The broker reads
-`<launch_records_dir>/<AGENT_ID>-<task_id[:8]>.json` (default
+`<launch_records_dir>/<agent_type>-<task_id[:8]>.json` (default
 `~/.claude/comms/artifacts/task-launches`, the `session.launch_records_dir` manifest setting)
 and accepts the run id only when the record's `agent`, `run_id` and `task_id` equal the broker's
-own `AGENT_ID` and the two presented ids, compared in lower case. Every other outcome is
+own agent type (the manifest's `agent_type`, the name the dispatcher launches the agent under,
+never a header) and the two presented ids, compared in lower case. Every other outcome is
 *unbound* and records NULL, as an interactive session does: no task id, no record, an unreadable
 record, a link or any other non-regular file (the read uses `O_NOFOLLOW` and `O_NONBLOCK`), a
 record over 64 KiB, malformed JSON, or a mismatch. The broker logs
@@ -109,6 +110,9 @@ file's contents. A miss is re-read at most once a second, because the dispatcher
 record just after it starts the session. The audit record, the OTel span and the forwarded
 headers all read the same per-call verdict, so none of them records an id the binding or the
 registry's owner guard refused. Attribution stays fail-open: an unbound call still runs.
+
+Binding is by agent type, so any broker of the same type could bind the run. A deployment
+that runs one broker per agent type, as forge does, is not affected.
 
 **Residual.** The launch records are files the agents' own OS user can write. An agent can still
 forge or overwrite a record and then claim a run, so binding turns "read an id and send it" into

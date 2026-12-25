@@ -55,9 +55,11 @@ guard protects only a row that already exists.
 
 So a run id is **bound to the launch record** before anything uses it. The
 dispatcher writes ``<agent>-<task_id[:8]>.json`` for every launch, holding
-``agent``, ``run_id`` and ``task_id``. A run id is accepted only when the record
-named by this broker's ``AGENT_ID`` and the task id holds exactly that agent and
-the two header values (ids compared in canonical lower case). Anything else is
+``agent``, ``run_id`` and ``task_id``, where ``agent`` is the agent *type* (the
+manifest's ``agent_type``, e.g. ``developer``), not the broker's ``AGENT_ID``
+(``developer-01``). A run id is accepted only when the record named by this
+broker's agent type and the task id holds exactly that type and the two header
+values (ids compared in canonical lower case). Anything else is
 *unbound* and stores NULL, exactly like an interactive session: no task id, no
 record, an unreadable record (``eacces``, reported apart from ``missing``), a
 record that is not a regular file, an oversized or malformed record, or a
@@ -69,6 +71,9 @@ another agent still lands as NULL. Every sink that records a run id (the audit
 record, the OTel span, the upstream ``X-Forge-Run-Id`` header) reads the one
 per-call verdict through :func:`call_identity`, so none of them records an id
 this module refused.
+
+Binding by type means any broker of that type could bind the run. Forge runs
+one broker per agent type.
 
 **Residual.** The records directory is writable by the same OS user, so an agent
 can still forge or overwrite a record. Binding turns "read an id and send it"
@@ -120,9 +125,9 @@ MAX_RECORD_BYTES = 64 * 1024
 # flood of calls carrying an unbound id cannot become a flood of file opens.
 MISS_RECHECK_SECONDS = 1.0
 
-# The agent id becomes part of a filename. identity.py already enforces this shape
-# for AGENT_ID; it is checked again here because a bad value would be a path.
-_AGENT_FILENAME_RE = re.compile(r"\A[a-z0-9][a-z0-9-]{0,62}\Z")
+# The agent type becomes part of a filename. The manifest already enforces this shape
+# for agent_type; it is checked again here because a bad value would be a path.
+_AGENT_FILENAME_RE = re.compile(r"\A[a-z0-9][a-z0-9_-]{0,62}\Z")
 
 # How long a registration is cached before the row is refreshed. This does two
 # jobs at once: it keeps the upsert to roughly once per run rather than once per
@@ -142,11 +147,11 @@ _MEMO_MAX = 512
 _seen: OrderedDict[tuple[str, str], float] = OrderedDict()
 # (run_id, task_id) pairs already linked in this process.
 _linked: OrderedDict[tuple[str, str], float] = OrderedDict()
-# (agent_id, run_id, task_id) triples a launch record has bound. Positive results only.
+# (agent_type, run_id, task_id) triples a launch record has bound. Positive results only.
 _bound: OrderedDict[tuple[str, str, str], float] = OrderedDict()
-# (agent_id, run_id, task_id) -> (monotonic time of the last miss, its reason code).
+# (agent_type, run_id, task_id) -> (monotonic time of the last miss, its reason code).
 _misses: OrderedDict[tuple[str, str, str], tuple[float, str]] = OrderedDict()
-# (agent_id, run_id) pairs already reported unbound: one ops line per run, not per call.
+# (agent_type, run_id) pairs already reported unbound: one ops line per run, not per call.
 _unbound_logged: OrderedDict[tuple[str, str], float] = OrderedDict()
 
 _records_dir: Path | None = None
@@ -249,8 +254,7 @@ def _read_record(path: Path) -> tuple[dict | None, str]:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             return None, "not_regular"
-        if st.st_size > MAX_RECORD_BYTES:
-            return None, "too_large"
+        # One byte past the cap tells an oversized record from one exactly at it.
         data = os.read(fd, MAX_RECORD_BYTES + 1)
     except OSError:
         return None, "read_error"
@@ -267,20 +271,20 @@ def _read_record(path: Path) -> tuple[dict | None, str]:
     return record, ""
 
 
-def _check_record(agent_id: str, run_id: str, task_id: str | None) -> str | None:
+def _check_record(agent_type: str, run_id: str, task_id: str | None) -> str | None:
     """Return None when the launch record binds the triple, else a short reason code."""
     if task_id is None:
         return "no_task_id"
-    if not _AGENT_FILENAME_RE.fullmatch(agent_id):
+    if not _AGENT_FILENAME_RE.fullmatch(agent_type):
         return "bad_agent"
     try:
-        path = _launch_records_dir() / f"{agent_id}-{task_id[:8]}.json"
+        path = _launch_records_dir() / f"{agent_type}-{task_id[:8]}.json"
         record, reason = _read_record(path)
     except PermissionError:
         return "eacces"
     if record is None:
         return reason
-    for field, want in (("agent", agent_id), ("run_id", run_id), ("task_id", task_id)):
+    for field, want in (("agent", agent_type), ("run_id", run_id), ("task_id", task_id)):
         got = record.get(field)
         if not isinstance(got, str):
             return "mismatch"
@@ -289,8 +293,11 @@ def _check_record(agent_id: str, run_id: str, task_id: str | None) -> str | None
     return None
 
 
-def bind_run_id(agent_id: str, run_id: str, task_id: str | None) -> str | None:
-    """Return None if the launch record binds ``run_id`` to ``agent_id``, else why not.
+def bind_run_id(agent_type: str, run_id: str, task_id: str | None) -> str | None:
+    """Return None if the launch record binds ``run_id`` to ``agent_type``, else why not.
+
+    ``agent_type`` is the broker's agent type, the name task-dispatcher launches
+    the agent under and writes into the record — never a header value.
 
     A positive answer is cached for the life of the process. A miss is not: the
     dispatcher writes the record after ``Popen``, so it is re-read on a later call,
@@ -299,14 +306,14 @@ def bind_run_id(agent_id: str, run_id: str, task_id: str | None) -> str | None:
     """
     if task_id is None:
         return "no_task_id"
-    key = (agent_id, run_id, task_id)
+    key = (agent_type, run_id, task_id)
     if key in _bound:
         return None
     now = time.monotonic()
     miss = _misses.get(key)
     if miss is not None and (now - miss[0]) < MISS_RECHECK_SECONDS:
         return miss[1]
-    reason = _check_record(agent_id, run_id, task_id)
+    reason = _check_record(agent_type, run_id, task_id)
     if reason is None:
         _misses.pop(key, None)
         _remember(_bound, key, now)
@@ -315,32 +322,32 @@ def bind_run_id(agent_id: str, run_id: str, task_id: str | None) -> str | None:
     return reason
 
 
-def _log_unbound(agent_id: str, run_id: str, task_id: str | None, reason: str) -> None:
-    if (agent_id, run_id) in _unbound_logged:
+def _log_unbound(agent_type: str, run_id: str, task_id: str | None, reason: str) -> None:
+    if (agent_type, run_id) in _unbound_logged:
         return
-    _remember(_unbound_logged, (agent_id, run_id), time.monotonic())
+    _remember(_unbound_logged, (agent_type, run_id), time.monotonic())
     _log.warning(
         "session_attribution_unbound",
         session_id=run_id,
-        agent_id=agent_id,
+        agent_type=agent_type,
         task_id=task_id,
         reason=reason,
     )
 
 
-def _bound_identity(agent_id: str) -> tuple[str | None, str | None]:
-    """The presented ids if the launch record binds them to ``agent_id``, else (None, None)."""
+def _bound_identity(agent_type: str) -> tuple[str | None, str | None]:
+    """The presented ids if the launch record binds them to ``agent_type``, else (None, None)."""
     run_id, task_id = read_run_identity()
     if run_id is None:
         return _UNATTRIBUTED
-    reason = bind_run_id(agent_id, run_id, task_id)
+    reason = bind_run_id(agent_type, run_id, task_id)
     if reason is not None:
-        _log_unbound(agent_id, run_id, task_id, reason)
+        _log_unbound(agent_type, run_id, task_id, reason)
         return _UNATTRIBUTED
     return run_id, task_id
 
 
-def call_identity(agent_id: str) -> tuple[str | None, str | None]:
+def call_identity(agent_type: str) -> tuple[str | None, str | None]:
     """The ``(run_id, task_id)`` this call's sinks may record, or ``(None, None)``.
 
     The audit record, the OTel span and the upstream identity headers all read
@@ -353,15 +360,20 @@ def call_identity(agent_id: str) -> tuple[str | None, str | None]:
         verdict = _call_identity.get()
         if verdict is not None:
             return verdict
-        return _bound_identity(agent_id)
+        return _bound_identity(agent_type)
     except Exception as e:  # fail-open: an unattributed call, never a failed one
         _log.warning("session_attribution_failed", error=type(e).__name__)
         return _UNATTRIBUTED
 
 
-async def _attribute(agent_id: str) -> tuple[tuple[str | None, str | None], str | None]:
-    """Decide this call's attribution. Returns (sink verdict, registry session id)."""
-    run_id, task_id = _bound_identity(agent_id)
+async def _attribute(
+    agent_id: str, agent_type: str
+) -> tuple[tuple[str | None, str | None], str | None]:
+    """Decide this call's attribution. Returns (sink verdict, registry session id).
+
+    The launch record binds by agent type; the registry row is owned by agent id.
+    """
+    run_id, task_id = _bound_identity(agent_type)
     if run_id is None:
         return _UNATTRIBUTED, None
 
@@ -414,7 +426,7 @@ async def _attribute(agent_id: str) -> tuple[tuple[str | None, str | None], str 
     return (run_id, task_id), run_id
 
 
-async def attribute_current_call(agent_id: str) -> str | None:
+async def attribute_current_call(agent_id: str, agent_type: str) -> str | None:
     """Register the current run as a session and return its id, or None.
 
     Returns the run id **only after** its ``sessions`` row has been written, so a
@@ -431,7 +443,7 @@ async def attribute_current_call(agent_id: str) -> str | None:
     ``REFRESH_SECONDS`` per run id.
     """
     try:
-        verdict, session_id = await _attribute(agent_id)
+        verdict, session_id = await _attribute(agent_id, agent_type)
     except Exception as e:  # fail-open — attribution must never block a tool call
         _log.warning("session_attribution_failed", error=type(e).__name__)
         verdict, session_id = _UNATTRIBUTED, None
@@ -471,7 +483,7 @@ class SessionAttributionMiddleware:
     async def __call__(self, agent_ctx, tool_name, kwargs, call_next):
         token = _call_identity.set(None)
         try:
-            await attribute_current_call(agent_ctx.agent_id)
+            await attribute_current_call(agent_ctx.agent_id, agent_ctx.agent_type)
             return await call_next()
         finally:
             _call_identity.reset(token)

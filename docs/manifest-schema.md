@@ -265,7 +265,7 @@ session:
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `launch_records_dir` | string | `~/.claude/comms/artifacts/task-launches` | Absolute path (or `~`-relative, expanded for the broker's user) to task-dispatcher's launch records. A forwarded run id is attributed only when `<dir>/<AGENT_ID>-<task_id[:8]>.json` names this broker's agent, that run id and that task id (v1.26.0) |
+| `launch_records_dir` | string | `~/.claude/comms/artifacts/task-launches` | Absolute path (or `~`-relative, expanded for the broker's user) to task-dispatcher's launch records. A forwarded run id is attributed only when `<dir>/<agent_type>-<task_id[:8]>.json` names this broker's agent type, that run id and that task id (v1.26.0) |
 
 A call whose run id the record doesn't bind is attributed to nothing: no `sessions` row, and
 null `run_id`/`task_id` in the audit record, the span and the forwarded headers. See the

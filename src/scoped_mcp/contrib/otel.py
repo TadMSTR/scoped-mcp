@@ -309,7 +309,7 @@ class OtelMiddleware:
             # Dispatcher run and task, when the call's attribution verdict carries them:
             # a trace can then be found by task id without going through an upstream.
             # An id the binding refused is left off. Attribution only.
-            run_id, task_id = call_identity(agent_ctx.agent_id)
+            run_id, task_id = call_identity(agent_ctx.agent_type)
             if run_id:
                 span.set_attribute("forge.run_id", run_id)
             if task_id:

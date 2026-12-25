@@ -45,11 +45,11 @@ def _write_record(records_dir: pathlib.Path, agent: str, run: str, task: str) ->
 
 @pytest.fixture(autouse=True)
 def launch_records(tmp_path, monkeypatch):
-    """Launch records binding RUN/TASK to every agent id these tests use.
+    """Launch records binding RUN/TASK to every agent type these tests use.
 
     Since 1.26.0 a sink records a run id only when the dispatcher's launch record binds
-    it to the broker's agent, so the forwarding tests need the record a real launch has.
-    "unknown" is the agent id @audited reports for a bare function with no module.
+    it to the broker's agent type, so the forwarding tests need the record a real launch
+    has. "unknown" is the type @audited uses for a bare function with no module.
     """
     from scoped_mcp import session
 
@@ -57,7 +57,7 @@ def launch_records(tmp_path, monkeypatch):
     records_dir = tmp_path / "task-launches"
     records_dir.mkdir()
     session.configure_session(str(records_dir))
-    for agent in ("test-agent", "a", "unknown"):
+    for agent in ("test", "t", "unknown"):
         _write_record(records_dir, agent, RUN, TASK)
     yield records_dir
     session._reset_for_tests()
@@ -214,7 +214,7 @@ def proxy_session_header(mod: McpProxyModule) -> str | None:
 
 def test_each_call_gets_its_own_ids(agent_ctx, echo_upstream, monkeypatch, launch_records):
     """The transport is built per call: a later call must not reuse an earlier call's id."""
-    _write_record(launch_records, "test-agent", TASK, TASK2)
+    _write_record(launch_records, "test", TASK, TASK2)
     mod = _module(agent_ctx, echo_upstream, forward_identity=True)
     monkeypatch.setenv("FORGE_RUN_ID", RUN)
     monkeypatch.setenv("FORGE_TASK_ID", TASK)

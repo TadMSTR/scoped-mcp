@@ -130,8 +130,20 @@ def test_p9_a_directory_is_not_regular(records):
 
 
 def test_p10_a_fifo_does_not_block_the_call(records):
-    os.mkfifo(records / f"developer-{TASK[:8]}.json")
-    assert session.bind_run_id("developer", RUN, TASK) == "not_regular"
+    fifo = records / f"developer-{TASK[:8]}.json"
+    os.mkfifo(fifo)
+    result: list = []
+    worker = threading.Thread(
+        target=lambda: result.append(session.bind_run_id("developer", RUN, TASK)), daemon=True
+    )
+    worker.start()
+    worker.join(timeout=2)
+    if worker.is_alive():
+        # Release the blocked reader so the test fails instead of hanging.
+        os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+        worker.join(timeout=2)
+        pytest.fail("opening the record blocked on a FIFO")
+    assert result == ["not_regular"]
 
 
 def test_p11_an_oversized_record_is_refused(records):
@@ -139,26 +151,27 @@ def test_p11_an_oversized_record_is_refused(records):
     assert session.bind_run_id("developer", RUN, TASK) == "too_large"
 
 
-def test_p11_a_record_that_grows_after_fstat_is_read_only_to_the_cap(records, monkeypatch):
-    """The read is bounded even if the size check is raced."""
+def test_p11_the_read_is_bounded_to_one_byte_past_the_cap(records, monkeypatch):
     write_record(records, "developer")
-    real_fstat = os.fstat
     reads: list[int] = []
     real_read = os.read
 
-    def small_fstat(fd):
-        st = real_fstat(fd)
-        return os.stat_result((st.st_mode, *st[1:6], 10, *st[7:]))
-
     def counting_read(fd, n):
         reads.append(n)
-        return b"{" + b" " * session.MAX_RECORD_BYTES + b"}"
+        return real_read(fd, n)
 
-    monkeypatch.setattr(session.os, "fstat", small_fstat)
     monkeypatch.setattr(session.os, "read", counting_read)
-    assert session.bind_run_id("developer", RUN, TASK) == "too_large"
+    assert session.bind_run_id("developer", RUN, TASK) is None
     assert reads == [session.MAX_RECORD_BYTES + 1]
-    monkeypatch.setattr(session.os, "read", real_read)
+
+
+def test_p11_a_record_exactly_at_the_cap_is_read(records):
+    record = {"agent": "developer", "run_id": RUN, "task_id": TASK}
+    body = json.dumps(record)
+    padded = body[:-1] + " " * (session.MAX_RECORD_BYTES - len(body)) + "}"
+    (records / f"developer-{TASK[:8]}.json").write_text(padded)
+    assert len(padded) == session.MAX_RECORD_BYTES
+    assert session.bind_run_id("developer", RUN, TASK) is None
 
 
 @pytest.mark.parametrize("content", [b"{not json", b"[1, 2]", b"\xff\xfe\x00", b"null"])
@@ -204,7 +217,7 @@ async def test_p15_a_permission_error_still_lets_the_call_through(records, monke
 
     monkeypatch.setattr(session.os, "open", denied)
     mw = session.SessionAttributionMiddleware()
-    ctx = AgentContext(agent_id="developer", agent_type="developer")
+    ctx = AgentContext(agent_id="developer-01", agent_type="developer")
     assert await mw(ctx, "t", {}, AsyncMock(return_value="ran")) == "ran"
 
 
@@ -249,9 +262,9 @@ async def test_p20_a_memo_hit_is_per_agent(records, monkeypatch):
     write_record(records, "developer")
     present(monkeypatch)
     reg = use_registry(monkeypatch, _Registry())
-    assert await session.attribute_current_call("developer") == RUN
-    assert await session.attribute_current_call("sysadmin") is None
-    assert [u["agent_id"] for u in reg.upserts] == ["developer"]
+    assert await session.attribute_current_call("developer-01", "developer") == RUN
+    assert await session.attribute_current_call("sysadmin-01", "sysadmin") is None
+    assert [u["agent_id"] for u in reg.upserts] == ["developer-01"]
 
 
 async def test_p21_presenting_another_agents_fresh_run_id_gains_nothing(records, monkeypatch):
@@ -262,11 +275,11 @@ async def test_p21_presenting_another_agents_fresh_run_id_gains_nothing(records,
     present(monkeypatch)
     reg = use_registry(monkeypatch, _Registry())
 
-    assert await session.attribute_current_call("sysadmin") is None
+    assert await session.attribute_current_call("sysadmin-01", "sysadmin") is None
     assert reg.upserts == []
 
-    assert await session.attribute_current_call("developer") == RUN
-    assert [(u["session_id"], u["agent_id"]) for u in reg.upserts] == [(RUN, "developer")]
+    assert await session.attribute_current_call("developer-01", "developer") == RUN
+    assert [(u["session_id"], u["agent_id"]) for u in reg.upserts] == [(RUN, "developer-01")]
 
 
 async def test_p22_unbound_is_logged_once_per_run_with_a_reason_code_only(records, monkeypatch):
@@ -278,7 +291,7 @@ async def test_p22_unbound_is_logged_once_per_run_with_a_reason_code_only(record
     monkeypatch.setattr(session.time, "monotonic", lambda: clock[0])
     with structlog.testing.capture_logs() as logs:
         for _ in range(5):
-            await session.attribute_current_call("developer")
+            await session.attribute_current_call("developer-01", "developer")
             clock[0] += session.MISS_RECHECK_SECONDS
     unbound = [e for e in logs if e["event"] == "session_attribution_unbound"]
     assert len(unbound) == 1
@@ -290,6 +303,25 @@ async def test_p22_unbound_is_logged_once_per_run_with_a_reason_code_only(record
 def test_p23_a_path_like_agent_id_never_touches_the_filesystem(records, monkeypatch, agent):
     monkeypatch.setattr(session.os, "open", lambda *a, **k: 1 / 0)
     assert session.bind_run_id(agent, RUN, TASK) == "bad_agent"
+
+
+async def test_the_record_binds_the_agent_type_and_the_row_keeps_the_agent_id(records, monkeypatch):
+    """task-dispatcher names the record and its `agent` field by agent type
+    (`developer`); forge's brokers run as AGENT_ID `developer-01`. The binding keys on
+    the type, and the registry row stays owned by the agent id."""
+    write_record(records, "developer")
+    present(monkeypatch)
+    reg = use_registry(monkeypatch, _Registry())
+    assert session.bind_run_id("developer-01", RUN, TASK) == "missing"
+    assert session.bind_run_id("developer", RUN, TASK) is None
+    assert await session.attribute_current_call("developer-01", "developer") == RUN
+    assert [(u["session_id"], u["agent_id"]) for u in reg.upserts] == [(RUN, "developer-01")]
+
+
+def test_an_underscore_agent_type_is_a_valid_filename(records):
+    """The manifest allows `_` in agent_type, so the filename check must too."""
+    write_record(records, "doc_health")
+    assert session.bind_run_id("doc_health", RUN, TASK) is None
 
 
 def test_the_default_directory_is_forges(monkeypatch, tmp_path):
@@ -329,7 +361,7 @@ def _sinks(monkeypatch, registry) -> tuple[dict, dict, dict]:
     from scoped_mcp.modules.mcp_proxy import McpProxyModule
 
     use_registry(monkeypatch, registry)
-    ctx = AgentContext(agent_id="developer", agent_type="developer")
+    ctx = AgentContext(agent_id="developer-01", agent_type="developer")
     sent: dict = {}
 
     class _Mod:
@@ -405,13 +437,17 @@ def test_q5_a_sink_outside_the_chain_binds_for_itself(records, monkeypatch):
     assert session.call_identity("developer") == (RUN, TASK)
 
 
-def test_the_verdict_does_not_outlive_its_call(records, monkeypatch):
-    write_record(records, "developer")
+async def test_the_verdict_does_not_outlive_its_call(records, monkeypatch):
+    """A later sink in the same task must not inherit an earlier call's verdict."""
+    path = write_record(records, "developer")
     present(monkeypatch)
-    use_registry(monkeypatch, _Registry(upsert_ok=False))
-    ctx = AgentContext(agent_id="developer", agent_type="developer")
-    asyncio.run(session.SessionAttributionMiddleware()(ctx, "t", {}, AsyncMock()))
+    use_registry(monkeypatch, _Registry(enabled=False))
+    ctx = AgentContext(agent_id="developer-01", agent_type="developer")
+    await session.SessionAttributionMiddleware()(ctx, "t", {}, AsyncMock())
+    path.unlink()
+    session._bound.clear()
     assert session._call_identity.get() is None
+    assert session.call_identity("developer") == (None, None)
 
 
 # -- the deployed header path (S3) --------------------------------------------

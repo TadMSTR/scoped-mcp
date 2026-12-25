@@ -363,7 +363,7 @@ class SessionConfig(BaseModel):
 
     # Directory holding task-dispatcher's launch records (<agent>-<task8>.json). A
     # forwarded run id is attributed only when the record there binds it to this
-    # broker's agent. None means forge's default, ~/.claude/comms/artifacts/task-launches.
+    # broker's agent type. None means forge's default, ~/.claude/comms/artifacts/task-launches.
     launch_records_dir: str | None = None
 
     @field_validator("launch_records_dir")

@@ -13,9 +13,9 @@ gate and ops-alert delivery. From a code review of 1.25.0.
 
 ### Changed
 - **A forwarded run id is attributed only when the launch record binds it.** The broker
-  reads `<launch_records_dir>/<AGENT_ID>-<task_id[:8]>.json` and accepts the presented
+  reads `<launch_records_dir>/<agent_type>-<task_id[:8]>.json` and accepts the presented
   `X-Forge-Run-Id`/`X-Forge-Task-Id` only when the record's `agent`, `run_id` and
-  `task_id` match the broker's agent and both ids. Before, the first agent to present a
+  `task_id` match the broker's agent type and both ids. Before, the first agent to present a
   run id became that run's owner. A call that isn't bound (no task id, no record, an
   unreadable, non-regular, oversized or malformed record, or a mismatch) is attributed to
   nothing, as an interactive session is, and the broker logs `session_attribution_unbound`

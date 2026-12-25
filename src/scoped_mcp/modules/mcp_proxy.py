@@ -923,12 +923,12 @@ class McpProxyModule(ToolModule):
         from ..session import call_identity
 
         headers: dict[str, str] = {}
-        agent_id = getattr(self.agent_ctx, "agent_id", "unknown")
-        run_id, task_id = call_identity(agent_id)
+        run_id, task_id = call_identity(getattr(self.agent_ctx, "agent_type", "unknown"))
         if run_id:
             headers[proxy_cfg.RUN_ID_HEADER] = run_id
         if task_id:
             headers[proxy_cfg.TASK_ID_HEADER] = task_id
+        agent_id = getattr(self.agent_ctx, "agent_id", "unknown")
         session_id = resolve_request_identity(agent_id, SESSION_ID).session_id
         if session_id and proxy_cfg.SESSION_ID_RE.fullmatch(session_id):
             headers[proxy_cfg.SESSION_ID_HEADER] = session_id

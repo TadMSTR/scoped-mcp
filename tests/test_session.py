@@ -155,7 +155,7 @@ async def test_interactive_session_registers_nothing(monkeypatch):
     """No launcher-minted id ⇒ no row, and the registry is never consulted."""
     _headers(monkeypatch)
     reg = _use(monkeypatch, _Registry())
-    assert await session.attribute_current_call("developer") is None
+    assert await session.attribute_current_call("developer", "developer") is None
     assert reg.upserts == []
     assert reg.links == []
 
@@ -167,7 +167,7 @@ async def test_placeholder_header_registers_nothing(monkeypatch):
         **{session.RUN_ID_HEADER: "${FORGE_RUN_ID}", session.TASK_ID_HEADER: "${FORGE_TASK_ID}"},
     )
     reg = _use(monkeypatch, _Registry())
-    assert await session.attribute_current_call("developer") is None
+    assert await session.attribute_current_call("developer", "developer") is None
     assert reg.upserts == []
 
 
@@ -175,7 +175,7 @@ async def test_registers_and_returns_run_id(monkeypatch):
     _headers(monkeypatch, **{session.RUN_ID_HEADER: RUN_ID, session.TASK_ID_HEADER: TASK_ID})
     reg = _use(monkeypatch, _Registry())
 
-    assert await session.attribute_current_call("developer") == RUN_ID
+    assert await session.attribute_current_call("developer", "developer") == RUN_ID
 
     assert len(reg.upserts) == 1
     call = reg.upserts[0]
@@ -196,14 +196,14 @@ async def test_agent_id_is_not_taken_from_a_header(monkeypatch):
         },
     )
     reg = _use(monkeypatch, _Registry())
-    await session.attribute_current_call("developer")
+    await session.attribute_current_call("developer", "developer")
     assert reg.upserts[0]["agent_id"] == "developer"
 
 
 async def test_disabled_registry_returns_none(monkeypatch):
     _headers(monkeypatch, **{session.RUN_ID_HEADER: RUN_ID, session.TASK_ID_HEADER: TASK_ID})
     reg = _use(monkeypatch, _Registry(enabled=False))
-    assert await session.attribute_current_call("developer") is None
+    assert await session.attribute_current_call("developer", "developer") is None
     assert reg.upserts == []
 
 
@@ -217,7 +217,7 @@ async def test_failed_upsert_degrades_to_none_not_a_dangling_id(monkeypatch):
     _headers(monkeypatch, **{session.RUN_ID_HEADER: RUN_ID, session.TASK_ID_HEADER: TASK_ID})
     reg = _use(monkeypatch, _Registry(upsert_ok=False))
 
-    assert await session.attribute_current_call("developer") is None
+    assert await session.attribute_current_call("developer", "developer") is None
     # And it must not have linked a task to a session row that was never written.
     assert reg.links == []
 
@@ -226,8 +226,8 @@ async def test_failed_upsert_is_retried_on_the_next_call(monkeypatch):
     """A transient failure must not be memoised as done."""
     _headers(monkeypatch, **{session.RUN_ID_HEADER: RUN_ID, session.TASK_ID_HEADER: TASK_ID})
     reg = _use(monkeypatch, _Registry(upsert_ok=False))
-    await session.attribute_current_call("developer")
-    await session.attribute_current_call("developer")
+    await session.attribute_current_call("developer", "developer")
+    await session.attribute_current_call("developer", "developer")
     assert len(reg.upserts) == 2
 
 
@@ -235,7 +235,7 @@ async def test_registers_once_per_run_not_once_per_call(monkeypatch):
     _headers(monkeypatch, **{session.RUN_ID_HEADER: RUN_ID, session.TASK_ID_HEADER: TASK_ID})
     reg = _use(monkeypatch, _Registry())
     for _ in range(25):
-        assert await session.attribute_current_call("developer") == RUN_ID
+        assert await session.attribute_current_call("developer", "developer") == RUN_ID
     assert len(reg.upserts) == 1
 
 
@@ -247,13 +247,13 @@ async def test_refresh_advances_last_seen_after_the_interval(monkeypatch):
     clock = [1000.0]
     monkeypatch.setattr(session.time, "monotonic", lambda: clock[0])
 
-    await session.attribute_current_call("developer")
+    await session.attribute_current_call("developer", "developer")
     clock[0] += session.REFRESH_SECONDS - 1
-    await session.attribute_current_call("developer")
+    await session.attribute_current_call("developer", "developer")
     assert len(reg.upserts) == 1, "refreshed too eagerly"
 
     clock[0] += 2
-    await session.attribute_current_call("developer")
+    await session.attribute_current_call("developer", "developer")
     assert len(reg.upserts) == 2, "never refreshed — last_seen_at would go stale"
 
 
@@ -264,9 +264,9 @@ async def test_distinct_runs_get_distinct_rows(monkeypatch, records):
     other_task = "cafef00d-0000-1111-2222-333333333333"
     write_record(records, "developer", other, other_task)
     _headers(monkeypatch, **{session.RUN_ID_HEADER: RUN_ID, session.TASK_ID_HEADER: TASK_ID})
-    await session.attribute_current_call("developer")
+    await session.attribute_current_call("developer", "developer")
     _headers(monkeypatch, **{session.RUN_ID_HEADER: other, session.TASK_ID_HEADER: other_task})
-    await session.attribute_current_call("developer")
+    await session.attribute_current_call("developer", "developer")
     assert [c["session_id"] for c in reg.upserts] == [RUN_ID, other]
 
 
@@ -278,7 +278,7 @@ async def test_memo_is_bounded(monkeypatch, records):
         task = f"{i:08d}-0000-1111-2222-333333333333"
         write_record(records, "developer", run, task)
         _headers(monkeypatch, **{session.RUN_ID_HEADER: run, session.TASK_ID_HEADER: task})
-        assert await session.attribute_current_call("developer") == run
+        assert await session.attribute_current_call("developer", "developer") == run
     assert len(session._seen) <= session._MEMO_MAX
     assert len(session._bound) <= session._MEMO_MAX
     assert len(session._linked) <= session._MEMO_MAX
@@ -291,7 +291,7 @@ async def test_links_session_to_task_once(monkeypatch):
     _headers(monkeypatch, **{session.RUN_ID_HEADER: RUN_ID, session.TASK_ID_HEADER: TASK_ID})
     reg = _use(monkeypatch, _Registry())
     for _ in range(5):
-        await session.attribute_current_call("developer")
+        await session.attribute_current_call("developer", "developer")
     assert len(reg.links) == 1
     assert reg.links[0] == {"session_id": RUN_ID, "task_id": TASK_ID, "role": "target"}
 
@@ -301,15 +301,15 @@ async def test_no_task_id_means_no_row_and_no_link(monkeypatch):
     is unbound: no session row, no link, NULL attribution."""
     _headers(monkeypatch, **{session.RUN_ID_HEADER: RUN_ID})
     reg = _use(monkeypatch, _Registry())
-    assert await session.attribute_current_call("developer") is None
+    assert await session.attribute_current_call("developer", "developer") is None
     assert reg.upserts == [] and reg.links == []
 
 
 async def test_failed_link_is_retried(monkeypatch):
     _headers(monkeypatch, **{session.RUN_ID_HEADER: RUN_ID, session.TASK_ID_HEADER: TASK_ID})
     reg = _use(monkeypatch, _Registry(link_ok=False))
-    await session.attribute_current_call("developer")
-    await session.attribute_current_call("developer")
+    await session.attribute_current_call("developer", "developer")
+    await session.attribute_current_call("developer", "developer")
     assert len(reg.links) == 2
 
 
@@ -324,7 +324,7 @@ async def test_registry_explosion_is_swallowed(monkeypatch):
         raise RuntimeError("vault down")
 
     monkeypatch.setattr("scoped_mcp.registry_db.get_registry", _boom)
-    assert await session.attribute_current_call("developer") is None
+    assert await session.attribute_current_call("developer", "developer") is None
 
 
 # -- middleware ---------------------------------------------------------------
@@ -376,6 +376,6 @@ async def test_another_agents_run_id_is_not_attributable(monkeypatch):
     # upsert_ok=False is exactly what the owner-mismatch guard returns.
     reg = _use(monkeypatch, _Registry(upsert_ok=False))
 
-    assert await session.attribute_current_call("developer") is None
+    assert await session.attribute_current_call("developer", "developer") is None
     # And no task link either — that FK points at the same disputed row.
     assert reg.links == []

@@ -1014,7 +1014,7 @@ def audited(tool_name: str) -> Callable:
             # registry's owner guard refused is never recorded. Attribution only.
             from .session import call_identity
 
-            run_id, task_id = call_identity(agent_id)
+            run_id, task_id = call_identity(getattr(agent_ctx, "agent_type", "unknown"))
 
             log_kwargs: dict[str, Any] = {
                 "tool": tool_name,

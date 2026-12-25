@@ -1015,6 +1015,38 @@ def test_await_dependency_ready_reads_a_malformed_url_as_not_ready(url: str) -> 
     assert elapsed < 1.0, "a URL that can never connect must not burn the wait budget"
 
 
+def test_an_exception_from_the_gate_fails_only_its_own_module(
+    agent_ctx: AgentContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The gate runs inside the per-module try, so even an error the gate's own
+    guards miss is that module's failed_init, not a stopped broker."""
+    _capture_alerts(monkeypatch)
+    manifest = Manifest.model_validate(
+        {
+            "agent_type": "test",
+            "modules": {
+                "bad": {"type": "no-url", "mode": "read", "config": {}},
+                "good": {"type": "no-url", "mode": "read", "config": {}},
+            },
+        }
+    )
+
+    def gate(module_name: str, *args: Any) -> None:
+        if module_name == "bad":
+            raise RuntimeError("gate broke")
+
+    with (
+        patch(
+            "scoped_mcp.registry._discover_module_classes",
+            return_value=({"no-url": _NoUrlModule}, {}),
+        ),
+        patch("scoped_mcp.registry._gate_local_dependency", side_effect=gate),
+    ):
+        server = build_server(agent_ctx, manifest)
+    names = _tool_names(server)
+    assert "good_ok" in names and "bad_ok" not in names
+
+
 def test_redact_url_survives_a_malformed_port() -> None:
     """e80156d7ca2a54e5: the log helper raised on the same input the gate did."""
     assert redact_url("http://u:secret@127.0.0.1:99999/mcp?k=v") == "http://127.0.0.1/mcp"

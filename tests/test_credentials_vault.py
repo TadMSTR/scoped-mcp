@@ -540,6 +540,33 @@ def test_retries_never_sleep_past_expiry_and_expiry_reads_unhealthy(
     assert edges == [False]
 
 
+@pytest.mark.asyncio
+async def test_expiry_alone_is_a_degraded_edge(monkeypatch: pytest.MonkeyPatch) -> None:
+    """One failed attempt after the estimated expiry is enough: the count is 1, but
+    the token is dead, so the health-change callback fires."""
+    import hvac
+
+    from scoped_mcp import credentials_vault as cv
+
+    src = _make_source(monkeypatch)
+    src._last_renewal_ok_ts = 1000.0
+    src._token_lease_duration = 3600
+    monkeypatch.setattr(cv.time, "time", lambda: 1000.0 + 3605)
+    client = hvac.Client(url="https://vault.example.com")
+    client.auth.token.renew_self = MagicMock(side_effect=RuntimeError("down"))
+    src._client = client
+    edges: list[bool] = []
+
+    async def _cb(health: dict) -> None:
+        edges.append(health["token_healthy"])
+
+    src.set_health_change_callback(_cb)
+    await src._renew_once()
+    assert src._consecutive_failures == 1
+    assert src._token_healthy is False
+    assert edges == [False]
+
+
 def test_credential_health_never_reports_an_expired_token_healthy(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

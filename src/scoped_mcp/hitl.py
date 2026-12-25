@@ -521,7 +521,7 @@ class HitlMiddleware:
             # session with no launcher-minted id, for a disabled registry, or for
             # a failed session upsert. It returns an id only once the matching
             # ``sessions`` row exists, which is what the foreign key requires.
-            session_id = await attribute_current_call(self._agent_id)
+            session_id = await attribute_current_call(self._agent_id, self._agent_type)
 
             registry = await get_registry()
             await registry.insert_hitl_approval(

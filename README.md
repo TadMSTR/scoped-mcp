@@ -1034,7 +1034,7 @@ guarantees. All are off by default; enable per-agent in the manifest:
   *Binding to the launch record* (v1.26.0). A presented run id counts only when
   the dispatcher's launch record `<agent>-<task_id[:8]>.json` in
   `session.launch_records_dir` (default `~/.claude/comms/artifacts/task-launches`)
-  names this broker's agent, that run id and that task id. Otherwise the call is
+  names this broker's agent type, that run id and that task id. Otherwise the call is
   unattributed and the broker logs `session_attribution_unbound` once per run,
   with a reason code. One agent can no longer claim another agent's run by
   presenting its id first. See the

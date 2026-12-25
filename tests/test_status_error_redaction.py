@@ -540,15 +540,19 @@ async def test_module_startup_error_is_redacted_in_status(agent_ctx: AgentContex
         assert leaked not in entry["error"]
 
 
-def _capture_retry(registry: Any) -> tuple[list[Any], Any]:
+def _capture_retry(registry: Any) -> tuple[list[Any], list[dict], Any]:
+    """The self-heal retry callable and the module_health dict build_server hands
+    the lifespan, so a test can drive the retry without running the lifespan."""
     retry: list[Any] = []
+    health: list[dict] = []
     real_lifespan = registry._make_module_lifespan
 
     def _capture(*args: Any, **kwargs: Any) -> Any:
         retry.append(kwargs.get("selfheal_retry"))
+        health.append(kwargs.get("module_health"))
         return real_lifespan(*args, **kwargs)
 
-    return retry, _capture
+    return retry, health, _capture
 
 
 @pytest.mark.usefixtures("_filters")
@@ -556,7 +560,7 @@ async def test_selfheal_retry_startup_error_is_redacted(agent_ctx: AgentContext)
     """H5a (cdaf128753434cf3): the retry path's failed_startup branch screens too."""
     from scoped_mcp import registry
 
-    retry, capture = _capture_retry(registry)
+    retry, health, capture = _capture_retry(registry)
     module_cls = _startup_failing_module([_url_secret_message("retry")])
     with (
         patch(
@@ -565,10 +569,12 @@ async def test_selfheal_retry_startup_error_is_redacted(agent_ctx: AgentContext)
         ),
         patch.object(registry, "_make_module_lifespan", capture),
     ):
-        server = build_server(agent_ctx, _manifest())
+        build_server(agent_ctx, _manifest())
         with pytest.raises(ConnectionError):
             await retry[0]("mod")
-    entry = (await _status(server))["modules"]["mod"]
+    # Read what the retry stored, not a status call: that would run the lifespan,
+    # whose own startup failure would overwrite the entry.
+    entry = health[0]["mod"]
     assert entry["status"] == "failed_startup"
     assert entry["error"].startswith("ConnectionError: retry")
     for leaked in (PASSWORD, KNOWN_SECRET, FILTERED):
@@ -596,7 +602,7 @@ async def test_a_recovered_instance_carries_its_manifest_key(agent_ctx: AgentCon
                 raise ConnectionError("upstream not ready")
             built.append(self)
 
-    retry, capture = _capture_retry(registry)
+    retry, _health, capture = _capture_retry(registry)
     with (
         patch(
             "scoped_mcp.registry._discover_module_classes",
