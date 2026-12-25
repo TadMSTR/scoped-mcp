@@ -105,7 +105,8 @@ never a header) and the two presented ids, compared in lower case. Every other o
 record, a link or any other non-regular file (the read uses `O_NOFOLLOW` and `O_NONBLOCK`), a
 record over 64 KiB, malformed JSON, or a mismatch. The broker logs
 `session_attribution_unbound` once per run with a reason code (`missing`, `eacces`,
-`not_regular`, `too_large`, `bad_json`, `mismatch`, `no_task_id`, `bad_agent`), never the
+`not_regular`, `too_large`, `bad_json`, `mismatch`, `no_task_id`, `bad_agent`,
+`bad_path`), never the
 file's contents. A miss is re-read at most once a second, because the dispatcher writes the
 record just after it starts the session. The audit record, the OTel span and the forwarded
 headers all read the same per-call verdict, so none of them records an id the binding or the

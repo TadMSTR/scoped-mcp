@@ -238,7 +238,7 @@ def _due(memo: OrderedDict, key, now: float, interval: float) -> bool:
     return last is None or (now - last) >= interval
 
 
-def _read_record(path: Path) -> tuple[dict | None, str]:
+def _read_record(path: str) -> tuple[dict | None, str]:
     """Read one launch record without following a link. Returns (record, reason)."""
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
@@ -277,8 +277,14 @@ def _check_record(agent_type: str, run_id: str, task_id: str | None) -> str | No
         return "no_task_id"
     if not _AGENT_FILENAME_RE.fullmatch(agent_type):
         return "bad_agent"
+    # The name is already safe (a checked agent type and 8 hex digits of a validated
+    # UUID). The containment check is a second, independent guard: the joined path
+    # must still sit directly in the records directory after normalisation.
+    base = os.path.normpath(str(_launch_records_dir()))
+    path = os.path.normpath(os.path.join(base, f"{agent_type}-{task_id[:8]}.json"))
+    if os.path.dirname(path) != base or not path.startswith(base + os.sep):
+        return "bad_path"
     try:
-        path = _launch_records_dir() / f"{agent_type}-{task_id[:8]}.json"
         record, reason = _read_record(path)
     except PermissionError:
         return "eacces"

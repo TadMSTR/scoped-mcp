@@ -13,6 +13,7 @@ import asyncio
 import errno
 import json
 import os
+import re
 import socket
 import threading
 import time
@@ -322,6 +323,17 @@ def test_an_underscore_agent_type_is_a_valid_filename(records):
     """The manifest allows `_` in agent_type, so the filename check must too."""
     write_record(records, "doc_health")
     assert session.bind_run_id("doc_health", RUN, TASK) is None
+
+
+@pytest.mark.parametrize("agent", ["../escape", "sub/dir"])
+def test_a_name_that_leaves_the_directory_is_refused_even_past_the_agent_check(
+    records, monkeypatch, agent
+):
+    """The containment check is independent of the agent-type pattern: with that
+    pattern defeated, a traversing name still never reaches the filesystem."""
+    monkeypatch.setattr(session, "_AGENT_FILENAME_RE", re.compile(r".*"))
+    monkeypatch.setattr(session.os, "open", lambda *a, **k: 1 / 0)
+    assert session.bind_run_id(agent, RUN, TASK) == "bad_path"
 
 
 def test_the_default_directory_is_forges(monkeypatch, tmp_path):
