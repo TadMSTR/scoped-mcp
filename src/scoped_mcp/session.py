@@ -82,6 +82,7 @@ call.
 
 from __future__ import annotations
 
+import contextlib
 import contextvars
 import errno
 import json
@@ -332,9 +333,11 @@ def bind_run_id(agent_type: str, run_id: str, task_id: str | None) -> str | None
         # Its own reason code keeps a code fault apart from an I/O error, and the
         # exception class (never its message) is logged on each re-read.
         reason = "check_error"
-        _log.warning(
-            "session_binding_check_failed", agent_type=agent_type, error=type(exc).__name__
-        )
+        # A failing log must not skip the memo below or break fail-open.
+        with contextlib.suppress(Exception):
+            _log.warning(
+                "session_binding_check_failed", agent_type=agent_type, error=type(exc).__name__
+            )
     if reason is None:
         global _bound_runs, _last_bound_at
         _misses.pop(key, None)

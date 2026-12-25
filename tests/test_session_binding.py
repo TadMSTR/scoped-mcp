@@ -441,6 +441,26 @@ def test_a_record_as_task_dispatcher_writes_it_binds(records):
         assert session.bind_run_id("developer", RUN, TASK) == "mismatch", field
 
 
+def test_a_failing_log_in_the_check_error_path_still_memoises_the_miss(records, monkeypatch):
+    """The check_error log line is best effort: if logging itself raises, the miss is
+    still memoised and bind_run_id still answers instead of raising."""
+    calls = []
+
+    def _boom(*a):
+        calls.append(a)
+        raise RuntimeError("unexpected")
+
+    class _BrokenLog:
+        def warning(self, *a, **k):
+            raise ValueError("log sink down")
+
+    monkeypatch.setattr(session, "_check_record", _boom)
+    monkeypatch.setattr(session, "_log", _BrokenLog())
+    assert session.bind_run_id("developer", RUN, TASK) == "check_error"
+    assert session.bind_run_id("developer", RUN, TASK) == "check_error"
+    assert len(calls) == 1
+
+
 def test_binding_health_counts_bound_and_unbound_runs(records, monkeypatch):
     monkeypatch.setattr(session.time, "time", lambda: 1_767_000_000.0)
     monkeypatch.setattr(session.time, "monotonic", lambda: 5.0)
