@@ -360,7 +360,8 @@ def binding_health() -> dict:
 
     ``bound_runs`` counts runs a launch record has bound since the broker started, and
     ``last_bound_at`` is when the latest one bound (epoch seconds, or None).
-    ``unbound_runs`` counts unbound runs by reason code, once per run as logged. A
+    ``unbound_runs`` counts unbound runs by reason code, once per run as logged (a run
+    whose log memo entry was evicted by ``_MEMO_MAX`` newer runs can count again). A
     broker serving dispatched runs that shows ``unbound_runs`` growing and
     ``bound_runs`` at 0 is not attributing anything: the records directory, its
     permissions or the dispatcher's record format has drifted. Reason codes only,
