@@ -5,7 +5,7 @@ Kept out of ``mcp_proxy.py`` so ``manifest.py`` can validate these keys at load 
 
 forward_identity
     ``true`` adds three per-call request headers to an HTTP upstream: ``X-Forge-Run-Id``
-    and ``X-Forge-Task-Id`` (each only when it validated as a UUID; a missing one is
+    and ``X-Forge-Task-Id`` (only when the launch record binds them; otherwise they are
     omitted, never sent empty) and ``X-Forge-Session-Id`` (scoped-mcp's per-client session
     id). Off by default: an upstream never receives a deployment's run ids unless its
     manifest block asks for them. **Attribution, not authorization** — see

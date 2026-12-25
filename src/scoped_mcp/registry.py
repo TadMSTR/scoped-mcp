@@ -944,6 +944,11 @@ def _register_status_tool(
         landing with a NULL session_id) or recording. It never affects healthy,
         because the registry is fail-open on purpose.
 
+        session_binding counts runs whose forwarded run id the launch record bound
+        (bound_runs, last_bound_at) and runs that missed at least once, by first
+        reason code (unbound_runs). Misses piling up with bound_runs at 0 means no
+        dispatched run is being attributed. It never affects healthy either.
+
         Call this at session start to check for degraded modules before running tasks.
         """
         required_failed, optional_failed = _split_failed_by_optional(
@@ -989,6 +994,16 @@ def _register_status_tool(
             result["session_registry"] = registry_health()
         except Exception as exc:  # diagnostic tool must never fail
             result["session_registry"] = {"error": type(exc).__name__}
+        # Launch-record binding counters. Also not folded into ``healthy``: attribution
+        # is fail-open. ``unbound_runs`` growing while ``bound_runs`` stays 0 means no
+        # dispatched run is being attributed (records directory, permissions or the
+        # dispatcher's record format drifted), which one per-run warning cannot show.
+        try:
+            from .session import binding_health
+
+            result["session_binding"] = binding_health()
+        except Exception as exc:  # diagnostic tool must never fail
+            result["session_binding"] = {"error": type(exc).__name__}
         result.update(_manifest_status_fields(manifest_snapshot))
         return result
 
@@ -1308,8 +1323,10 @@ def build_server(
         class_name = _resolve_class_name(module_name, module_cfg)
         module_cls = available[class_name]
         ops.info("loading_module", module=module_name, class_name=class_name, mode=module_cfg.mode)
-        _gate_local_dependency(module_name, module_cfg, ops, gate_budget)
         try:
+            # Inside the per-module try: anything the gate raises makes this module
+            # failed_init and leaves every other module to load.
+            _gate_local_dependency(module_name, module_cfg, ops, gate_budget)
             credentials = _resolve_module_credentials(
                 module_cls, manifest, vault_bundle=vault_bundle
             )

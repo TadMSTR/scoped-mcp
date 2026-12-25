@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import ClassVar
 
 import pytest
+import structlog
 
 from scoped_mcp import ops_alert
 from scoped_mcp.ops_alert import (
@@ -352,3 +353,79 @@ def test_ambient_alert_env_does_not_reach_a_test(monkeypatch: pytest.MonkeyPatch
 
     leaked = sorted(v for v in _ALERT_ENV_VARS if v in os.environ)
     assert leaked == [], f"ambient alert config reached the test: {leaked}"
+
+
+# ── non-2xx answers ──────────────────────────────────────────────────────────
+
+
+def _install_status_transport(
+    monkeypatch: pytest.MonkeyPatch, *, matrix: int, ntfy: int
+) -> list[str]:
+    """Real httpx clients whose transport answers each sink with a fixed status.
+
+    The recorder above never returns a non-2xx response, so deleting raise_for_status()
+    survived every test (2fe4c7a385ccb7ca). These responses are real httpx.Response
+    objects, so the real raise_for_status() decides.
+    """
+    import httpx
+
+    seen: list[str] = []
+    real_client = httpx.AsyncClient
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sink = "matrix" if request.method == "PUT" else "ntfy"
+        seen.append(sink)
+        return httpx.Response(matrix if sink == "matrix" else ntfy)
+
+    def factory(*args, **kwargs) -> httpx.AsyncClient:
+        return real_client(*args, transport=httpx.MockTransport(handler), **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", factory)
+    return seen
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [401, 403, 500])
+async def test_a_rejected_matrix_send_is_not_delivered_and_falls_back(
+    monkeypatch: pytest.MonkeyPatch, status: int
+) -> None:
+    _set_matrix_env(monkeypatch)
+    _set_ntfy_env(monkeypatch)
+    seen = _install_status_transport(monkeypatch, matrix=status, ntfy=200)
+    with structlog.testing.capture_logs() as logs:
+        ok = await send_ops_alert("vault_credentials_degraded", {"agent_id": "research"})
+    assert ok is True
+    assert seen == ["matrix", "ntfy"], "a rejected Matrix send must trigger the ntfy fallback"
+    (failed,) = [e for e in logs if e["event"] == "ops_alert_matrix_failed"]
+    assert failed["error"] == "HTTPStatusError"
+    assert "example" not in repr(logs) and "!room" not in repr(logs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [401, 403, 500])
+async def test_a_rejected_ntfy_send_is_not_delivered(
+    monkeypatch: pytest.MonkeyPatch, status: int
+) -> None:
+    _clear_matrix_env(monkeypatch)
+    _set_ntfy_env(monkeypatch)
+    seen = _install_status_transport(monkeypatch, matrix=200, ntfy=status)
+    with structlog.testing.capture_logs() as logs:
+        ok = await send_ops_alert("vault_credentials_degraded", {"agent_id": "research"})
+    assert ok is False
+    assert seen == ["ntfy"]
+    (failed,) = [e for e in logs if e["event"] == "ops_alert_ntfy_failed"]
+    assert failed["error"] == "HTTPStatusError"
+    assert any(e["event"] == "ops_alert_not_delivered" for e in logs)
+    assert "ntfy.example.com" not in repr(logs) and "forge" not in repr(logs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [401, 403, 500])
+async def test_both_sinks_rejecting_reports_not_delivered(
+    monkeypatch: pytest.MonkeyPatch, status: int
+) -> None:
+    _set_matrix_env(monkeypatch)
+    _set_ntfy_env(monkeypatch)
+    seen = _install_status_transport(monkeypatch, matrix=status, ntfy=status)
+    assert await send_ops_alert("vault_credentials_degraded", {"agent_id": "x"}) is False
+    assert seen == ["matrix", "ntfy"]

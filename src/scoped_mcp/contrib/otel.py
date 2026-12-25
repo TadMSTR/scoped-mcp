@@ -42,7 +42,7 @@ from opentelemetry import trace
 from opentelemetry.trace import Status, StatusCode
 
 from ..audit import _MAX_ARG_LEN, log_screening_failure, screen_reported_text
-from ..session import read_run_identity
+from ..session import call_identity
 
 _TRACER_NAME = "scoped_mcp"
 _log = structlog.get_logger("ops")
@@ -306,9 +306,10 @@ class OtelMiddleware:
             span.set_attribute("scoped_mcp.agent.id", agent_ctx.agent_id)
             span.set_attribute("scoped_mcp.agent.type", agent_ctx.agent_type)
             span.set_attribute("scoped_mcp.tool.name", tool_name)
-            # Dispatcher run and task, when the call carries them: a trace can then be
-            # found by task id without going through an upstream. Attribution only.
-            run_id, task_id = read_run_identity()
+            # Dispatcher run and task, when the call's attribution verdict carries them:
+            # a trace can then be found by task id without going through an upstream.
+            # An id the binding refused is left off. Attribution only.
+            run_id, task_id = call_identity(agent_ctx.agent_type)
             if run_id:
                 span.set_attribute("forge.run_id", run_id)
             if task_id:

@@ -1024,13 +1024,16 @@ def test_render_hides_each_scalar_in_a_list_under_a_secret_looking_key(key: str)
         ({"auth": {"username": "bob", "pass": "pass-in-clear-5"}}, "pass-in-clear-5"),
         ({"auth": {"nested": {"deeper": "deep-in-clear-6"}}}, "deep-in-clear-6"),
         ({"secret": {"pin": 482913}}, "482913"),
-        # R2-01: a plain member key does not make a credential-shaped value safe to show.
+        # A plain member key does not make a credential-shaped value safe to show.
         ({"auth": {"scheme": "Basic dXNlcjpwYXNzNw=="}}, "dXNlcjpwYXNzNw=="),
         ({"auth": {"type": "Bearer tok-in-clear-8"}}, "tok-in-clear-8"),
         ({"auth": {"user": "name:pw-in-clear-9"}}, "pw-in-clear-9"),
         ({"auth": {"user": ["ok", "name:pw-in-clear-10"]}}, "pw-in-clear-10"),
         ({"auth": {"role": "x" * 65}}, "x" * 65),
         ({"auth": {"mode": 4829131}}, "4829131"),
+        # The plain-value check is a fullmatch: a `$`-anchored match would accept a
+        # trailing newline. The rendered JSON escapes it, hence the literal backslash.
+        ({"auth": {"role": "admin\n"}}, "admin\\n"),
     ],
 )
 def test_render_hides_a_member_under_a_secret_looking_ancestor(

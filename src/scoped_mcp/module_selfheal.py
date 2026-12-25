@@ -104,9 +104,20 @@ def redact_url(url: str) -> str:
         parts = urlsplit(url)
     except ValueError:
         return "<unparseable-url>"
+    try:
+        port = parts.port
+    except ValueError:
+        # A non-numeric or out-of-range port. A logging helper must never take
+        # startup down. The port may be the head of a password holding an
+        # unencoded "/", "?" or "#", so nothing of it is rebuilt.
+        return "<unparseable-url>"
+    if "@" in parts.path or "@" in parts.query or "@" in parts.fragment:
+        # An "@" after the authority is a userinfo split by a "/", "?" or "#" in the
+        # password: the "host" parsed is the username and the "port" a password head.
+        return "<unparseable-url>"
     netloc = parts.hostname or ""
-    if parts.port is not None:
-        netloc = f"{netloc}:{parts.port}"
+    if port is not None:
+        netloc = f"{netloc}:{port}"
     return urlunsplit((parts.scheme, netloc, parts.path, "", ""))
 
 
@@ -155,12 +166,18 @@ def await_dependency_ready(
 
     Never raises, and never waits longer than ``timeout``: on expiry the caller
     falls through to its normal init path, records ``failed_init``, and the
-    background re-init loop takes over from there. Startup stays bounded.
+    background re-init loop takes over from there. Startup stays bounded. A URL
+    that can never connect — a non-numeric or out-of-range port, or a host the
+    IDNA codec refuses (a label over 63 characters) — is "not ready" at once,
+    not an exception: one module's config typo must not stop the broker.
     """
-    parts = urlsplit(url)
-    host = parts.hostname
-    port = parts.port or (443 if parts.scheme == "https" else 80)
     started = time.monotonic()
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname
+        port = parts.port or (443 if parts.scheme == "https" else 80)
+    except ValueError:
+        return False, 0.0
     if not host:
         return False, 0.0
 
@@ -171,6 +188,9 @@ def await_dependency_ready(
                 return True, time.monotonic() - started
         except OSError:
             pass
+        except ValueError:
+            # UnicodeError (IDNA) is a ValueError. Retrying cannot fix the URL.
+            return False, time.monotonic() - started
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return False, time.monotonic() - started

@@ -222,6 +222,11 @@ def _run_serve(args: argparse.Namespace) -> None:
             enabled=bool(audit_cfg and audit_cfg.agent_bus_hitl_emit),
             comms_dir=audit_cfg.agent_bus_comms_dir if audit_cfg else None,
         )
+        # Where the run-id binding reads launch records (session.py). Set before the
+        # server takes a call, so the first call already binds against it.
+        from .session import configure_session
+
+        configure_session(manifest.session.launch_records_dir)
         ops.info("session_ready", session_id=SESSION_ID)
 
         middleware = _build_middleware(

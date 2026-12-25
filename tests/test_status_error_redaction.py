@@ -493,3 +493,124 @@ def test_url_query_stripping_keeps_text_without_a_url_query() -> None:
     assert _screen_status_text(text, "test-agent") == (
         "plain? text with a?b and https://h.test/p#frag and 'https://h.test/q?<query removed>'"
     )
+
+
+# ── startup() errors on first start and on a self-heal retry ───────────────────
+
+
+def _startup_failing_module(messages: list[str]) -> type[ToolModule]:
+    """Instantiates fine; startup() raises the next message (the last one repeats)."""
+
+    class _FailsStartup(ToolModule):
+        name: ClassVar[str] = "raises"
+        scoping = None
+        required_credentials: ClassVar[list[str]] = []
+        # Present so the registry stamps the manifest key, as it does for mcp_proxy.
+        _manifest_key = ""
+
+        async def startup(self) -> None:
+            raise ConnectionError(messages.pop(0) if len(messages) > 1 else messages[0])
+
+    return _FailsStartup
+
+
+def _url_secret_message(marker: str) -> str:
+    return (
+        f"{marker}: Client error '401 Unauthorized' for url "
+        f"'https://svc:{PASSWORD}@127.0.0.1:9000/mcp?api_key={FILTERED}' token={KNOWN_SECRET}"
+    )
+
+
+@pytest.mark.usefixtures("_filters")
+async def test_module_startup_error_is_redacted_in_status(agent_ctx: AgentContext) -> None:
+    """code review 58815ef7b35d422c: the lifespan's startup() failure is screened before it is
+    stored, so scoped_mcp_status never returns URL userinfo, a query token or a known
+    secret value."""
+    module_cls = _startup_failing_module([_url_secret_message("lifespan")])
+    with patch(
+        "scoped_mcp.registry._discover_module_classes",
+        return_value=({"raises": module_cls}, {}),
+    ):
+        server = build_server(agent_ctx, _manifest())
+    status = await _status(server)
+    entry = status["modules"]["mod"]
+    assert entry["status"] == "failed_startup"
+    assert entry["error"].startswith("ConnectionError: lifespan")
+    for leaked in (PASSWORD, KNOWN_SECRET, FILTERED):
+        assert leaked not in entry["error"]
+
+
+def _capture_retry(registry: Any) -> tuple[list[Any], list[dict], Any]:
+    """The self-heal retry callable and the module_health dict build_server hands
+    the lifespan, so a test can drive the retry without running the lifespan."""
+    retry: list[Any] = []
+    health: list[dict] = []
+    real_lifespan = registry._make_module_lifespan
+
+    def _capture(*args: Any, **kwargs: Any) -> Any:
+        retry.append(kwargs.get("selfheal_retry"))
+        health.append(kwargs.get("module_health"))
+        return real_lifespan(*args, **kwargs)
+
+    return retry, health, _capture
+
+
+@pytest.mark.usefixtures("_filters")
+async def test_selfheal_retry_startup_error_is_redacted(agent_ctx: AgentContext) -> None:
+    """code review cdaf128753434cf3: the retry path's failed_startup branch screens too."""
+    from scoped_mcp import registry
+
+    retry, health, capture = _capture_retry(registry)
+    module_cls = _startup_failing_module([_url_secret_message("retry")])
+    with (
+        patch(
+            "scoped_mcp.registry._discover_module_classes",
+            return_value=({"raises": module_cls}, {}),
+        ),
+        patch.object(registry, "_make_module_lifespan", capture),
+    ):
+        build_server(agent_ctx, _manifest())
+        with pytest.raises(ConnectionError):
+            await retry[0]("mod")
+    # Read what the retry stored, not a status call: that would run the lifespan,
+    # whose own startup failure would overwrite the entry.
+    entry = health[0]["mod"]
+    assert entry["status"] == "failed_startup"
+    assert entry["error"].startswith("ConnectionError: retry")
+    for leaked in (PASSWORD, KNOWN_SECRET, FILTERED):
+        assert leaked not in entry["error"]
+
+
+async def test_a_recovered_instance_carries_its_manifest_key(agent_ctx: AgentContext) -> None:
+    """code review cdaf128753434cf3: the agent-bus signing hook looks proxied tools up by
+    _manifest_key, so the instance the retry builds must have it, not only the first."""
+    from scoped_mcp import registry
+
+    built: list[Any] = []
+    attempts = {"init": 0}
+
+    class _RecoversOnRetry(ToolModule):
+        name: ClassVar[str] = "raises"
+        scoping = None
+        required_credentials: ClassVar[list[str]] = []
+        _manifest_key = ""
+
+        def __init__(self, agent_ctx: Any, credentials: dict, config: dict) -> None:
+            super().__init__(agent_ctx, credentials, config)
+            attempts["init"] += 1
+            if attempts["init"] == 1:
+                raise ConnectionError("upstream not ready")
+            built.append(self)
+
+    retry, _health, capture = _capture_retry(registry)
+    with (
+        patch(
+            "scoped_mcp.registry._discover_module_classes",
+            return_value=({"raises": _RecoversOnRetry}, {}),
+        ),
+        patch.object(registry, "_make_module_lifespan", capture),
+    ):
+        build_server(agent_ctx, _manifest())
+        recovered = await retry[0]("mod")
+    assert built == [recovered]
+    assert recovered._manifest_key == "mod"

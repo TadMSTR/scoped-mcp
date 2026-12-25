@@ -78,11 +78,12 @@ Config:
         keys-not-values discipline _validate_arguments uses for arguments.
 
     forward_identity (bool): HTTP only, default false. When true, every proxied call
-        also sends X-Forge-Run-Id and X-Forge-Task-Id (each only when it validated as a
-        UUID) and X-Forge-Session-Id (this broker's per-client session id), so the
-        upstream can attribute the call to a dispatcher run and task. Attribution, not
-        authorization: see docs/threat-model.md. Static ``headers`` may not name these
-        three while it is on. Ignored, with a warning, on stdio.
+        also sends X-Forge-Run-Id and X-Forge-Task-Id (only when the launch record binds
+        them; see session.call_identity) and X-Forge-Session-Id (this broker's
+        per-client session id), so the upstream can attribute the call to a dispatcher
+        run and task. Attribution, not authorization: see docs/threat-model.md. Static
+        ``headers`` may not name these three while it is on. Ignored, with a warning, on
+        stdio.
 
     result_attributes (list[dict]): Optional ``{tool, path, transform, name}`` entries
         (at most 8). After a successful call of ``tool`` — the namespaced name agents
@@ -913,16 +914,17 @@ class McpProxyModule(ToolModule):
     def _identity_headers(self) -> dict[str, str]:
         """The forward_identity headers for the in-flight call; only valid values are sent.
 
-        Run and task ids come from session.read_run_identity(), which already validated
-        them as UUIDs; the session id is this broker's per-client id. A missing value is
+        Run and task ids come from session.call_identity(), the call's attribution
+        verdict: an id the launch-record binding or the owner guard refused is not
+        sent. The session id is this broker's per-client id. A missing value is
         omitted, never sent empty.
         """
         from ..audit import SESSION_ID
         from ..identity import resolve_request_identity
-        from ..session import read_run_identity
+        from ..session import call_identity
 
         headers: dict[str, str] = {}
-        run_id, task_id = read_run_identity()
+        run_id, task_id = call_identity(getattr(self.agent_ctx, "agent_type", "unknown"))
         if run_id:
             headers[proxy_cfg.RUN_ID_HEADER] = run_id
         if task_id:
