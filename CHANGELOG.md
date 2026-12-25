@@ -16,7 +16,8 @@ gate and ops-alert delivery. From a code review of 1.25.0.
   reads `<launch_records_dir>/<agent_type>-<task_id[:8]>.json` and accepts the presented
   `X-Forge-Run-Id`/`X-Forge-Task-Id` only when the record's `agent`, `run_id` and
   `task_id` match the broker's agent type and both ids. A call that isn't bound (no task id, no record, an
-  unreadable, non-regular, oversized or malformed record, or a mismatch) is attributed to
+  unreadable, non-regular, oversized or malformed record, a mismatch, or a fault in the
+  check itself) is attributed to
   nothing, as an interactive session is, and the broker logs `session_attribution_unbound`
   once per run with a reason code. `scoped_mcp_status` reports `session_binding`, the runs
   bound since start, when the last one bound, and the runs that missed at least once, by

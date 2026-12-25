@@ -331,7 +331,7 @@ def bind_run_id(agent_type: str, run_id: str, task_id: str | None) -> str | None
         # Anything unforeseen is a miss like any other, so it is memoised and
         # re-read at most once per MISS_RECHECK_SECONDS rather than on every call.
         # Its own reason code keeps a code fault apart from an I/O error, and the
-        # exception class (never its message) is logged on each re-read.
+        # exception class (never its message) is logged each time the check runs.
         reason = "check_error"
         # A failing log must not skip the memo below or break fail-open.
         with contextlib.suppress(Exception):
