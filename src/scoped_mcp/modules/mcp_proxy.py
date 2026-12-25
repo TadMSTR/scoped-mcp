@@ -78,11 +78,12 @@ Config:
         keys-not-values discipline _validate_arguments uses for arguments.
 
     forward_identity (bool): HTTP only, default false. When true, every proxied call
-        also sends X-Forge-Run-Id and X-Forge-Task-Id (each only when it validated as a
-        UUID) and X-Forge-Session-Id (this broker's per-client session id), so the
-        upstream can attribute the call to a dispatcher run and task. Attribution, not
-        authorization: see docs/threat-model.md. Static ``headers`` may not name these
-        three while it is on. Ignored, with a warning, on stdio.
+        also sends X-Forge-Run-Id and X-Forge-Task-Id (only when the launch record binds
+        them; see session.call_identity) and X-Forge-Session-Id (this broker's
+        per-client session id), so the upstream can attribute the call to a dispatcher
+        run and task. Attribution, not authorization: see docs/threat-model.md. Static
+        ``headers`` may not name these three while it is on. Ignored, with a warning, on
+        stdio.
 
     result_attributes (list[dict]): Optional ``{tool, path, transform, name}`` entries
         (at most 8). After a successful call of ``tool`` — the namespaced name agents

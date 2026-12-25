@@ -47,13 +47,8 @@ What is and is not trusted
 bearer token — so *who acted* remains non-spoofable. Only the session
 *correlation* rides the header.
 
-A well-formed UUID is not proof of ownership. Real run ids are readable out of
-``~/.claude/comms/artifacts/task-launches/`` by any agent running as the same
-user, so an agent could present another agent's fresh run id before that agent's
-first call and become the run's owner: ``registry_db.upsert_session``'s owner
-guard protects only a row that already exists.
-
-So a run id is **bound to the launch record** before anything uses it. The
+A well-formed UUID is not proof of ownership, so a run id is **bound to the
+launch record** before anything uses it. The
 dispatcher writes ``<agent>-<task_id[:8]>.json`` for every launch, holding
 ``agent``, ``run_id`` and ``task_id``, where ``agent`` is the agent *type* (the
 manifest's ``agent_type``, e.g. ``developer``), not the broker's ``AGENT_ID``
@@ -155,6 +150,13 @@ _misses: OrderedDict[tuple[str, str, str], tuple[float, str]] = OrderedDict()
 _unbound_logged: OrderedDict[tuple[str, str], float] = OrderedDict()
 
 _records_dir: Path | None = None
+
+# Process-wide binding counters for scoped_mcp_status. A per-run warning cannot tell
+# "this run's record is not written yet" from "no run binds at all" (a renamed record
+# field, a wrong records directory, a broker that lost read access): these can.
+_bound_runs = 0
+_last_bound_at: float | None = None
+_unbound_runs: dict[str, int] = {}
 
 # This call's attribution verdict: the (run_id, task_id) a sink may record, or
 # (None, None). None (unset) until the attribution step has run for the call.
@@ -264,7 +266,9 @@ def _read_record(path: str) -> tuple[dict | None, str]:
         return None, "too_large"
     try:
         record = json.loads(data.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        # RecursionError is what json.loads raises on deep nesting; it is not a
+        # ValueError, and left uncaught it skipped the miss memo below.
         return None, "bad_json"
     if not isinstance(record, dict):
         return None, "bad_json"
@@ -282,7 +286,8 @@ def _check_record(agent_type: str, run_id: str, task_id: str | None) -> str | No
     # must still sit directly in the records directory after normalisation.
     base = os.path.normpath(str(_launch_records_dir()))
     path = os.path.normpath(os.path.join(base, f"{agent_type}-{task_id[:8]}.json"))
-    if os.path.dirname(path) != base or not path.startswith(base + os.sep):
+    prefix = base if base.endswith(os.sep) else base + os.sep
+    if os.path.dirname(path) != base or not path.startswith(prefix):
         return "bad_path"
     try:
         record, reason = _read_record(path)
@@ -319,10 +324,18 @@ def bind_run_id(agent_type: str, run_id: str, task_id: str | None) -> str | None
     miss = _misses.get(key)
     if miss is not None and (now - miss[0]) < MISS_RECHECK_SECONDS:
         return miss[1]
-    reason = _check_record(agent_type, run_id, task_id)
+    try:
+        reason = _check_record(agent_type, run_id, task_id)
+    except Exception:
+        # Anything unforeseen is a miss like any other, so it is memoised and
+        # re-read at most once per MISS_RECHECK_SECONDS rather than on every call.
+        reason = "read_error"
     if reason is None:
+        global _bound_runs, _last_bound_at
         _misses.pop(key, None)
         _remember(_bound, key, now)
+        _bound_runs += 1
+        _last_bound_at = time.time()
         return None
     _remember(_misses, key, (now, reason))
     return reason
@@ -332,6 +345,7 @@ def _log_unbound(agent_type: str, run_id: str, task_id: str | None, reason: str)
     if (agent_type, run_id) in _unbound_logged:
         return
     _remember(_unbound_logged, (agent_type, run_id), time.monotonic())
+    _unbound_runs[reason] = _unbound_runs.get(reason, 0) + 1
     _log.warning(
         "session_attribution_unbound",
         session_id=run_id,
@@ -339,6 +353,24 @@ def _log_unbound(agent_type: str, run_id: str, task_id: str | None, reason: str)
         task_id=task_id,
         reason=reason,
     )
+
+
+def binding_health() -> dict:
+    """Process-wide binding counters for ``scoped_mcp_status``. Never raises.
+
+    ``bound_runs`` counts runs a launch record has bound since the broker started, and
+    ``last_bound_at`` is when the latest one bound (epoch seconds, or None).
+    ``unbound_runs`` counts unbound runs by reason code, once per run as logged. A
+    broker serving dispatched runs that shows ``unbound_runs`` growing and
+    ``bound_runs`` at 0 is not attributing anything: the records directory, its
+    permissions or the dispatcher's record format has drifted. Reason codes only,
+    never an id or file contents.
+    """
+    return {
+        "bound_runs": _bound_runs,
+        "last_bound_at": _last_bound_at,
+        "unbound_runs": dict(sorted(_unbound_runs.items())),
+    }
 
 
 def _bound_identity(agent_type: str) -> tuple[str | None, str | None]:
@@ -497,12 +529,15 @@ class SessionAttributionMiddleware:
 
 def _reset_for_tests() -> None:
     """Clear the process-local memos and the configured directory. Tests only."""
-    global _records_dir
+    global _records_dir, _bound_runs, _last_bound_at
     _seen.clear()
     _linked.clear()
     _bound.clear()
     _misses.clear()
     _unbound_logged.clear()
+    _unbound_runs.clear()
+    _bound_runs = 0
+    _last_bound_at = None
     _records_dir = None
 
 

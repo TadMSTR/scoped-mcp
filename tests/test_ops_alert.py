@@ -355,7 +355,7 @@ def test_ambient_alert_env_does_not_reach_a_test(monkeypatch: pytest.MonkeyPatch
     assert leaked == [], f"ambient alert config reached the test: {leaked}"
 
 
-# ── scoped-mcp-hardening part 4: O1 (non-2xx answers) ─────────────────────────
+# ── non-2xx answers ──────────────────────────────────────────────────────────
 
 
 def _install_status_transport(

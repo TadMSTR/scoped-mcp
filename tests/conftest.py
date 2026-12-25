@@ -19,6 +19,8 @@ OUTBOUND_ENV_NAMES = (
     "MATRIX_ACCESS_TOKEN",
     "VAULT_ROLE_ID",
     "VAULT_SECRET_ID",
+    # Not a sink itself, but it lets a failed renewal reach the real AppRole login.
+    "SCOPED_MCP_VAULT_REAUTH",
 )
 
 

@@ -944,7 +944,7 @@ def test_classify_failure_splits_transient_from_permanent() -> None:
     assert classify_failure(ImportError("no module named x")) == "permanent"
 
 
-# ── scoped-mcp-hardening part 4: H1-H3 ────────────────────────────────────────
+# ── dependency gate errors, retry backoff, close() ─────────────────────────────
 
 
 class _NoUrlModule(ToolModule):
@@ -971,7 +971,7 @@ class _NoUrlModule(ToolModule):
 def test_a_malformed_loopback_url_fails_only_its_own_module(
     agent_ctx: AgentContext, monkeypatch: pytest.MonkeyPatch, url: str
 ) -> None:
-    """H1 (2a9b3633b0c21c97): the dependency gate raised outside the per-module try, so
+    """code review 2a9b3633b0c21c97: the dependency gate raised outside the per-module try, so
     one module's config typo stopped build_server and PM2 restart-looped the broker."""
     _capture_alerts(monkeypatch)
     manifest = Manifest.model_validate(
@@ -1049,13 +1049,29 @@ def test_an_exception_from_the_gate_fails_only_its_own_module(
 
 def test_redact_url_survives_a_malformed_port() -> None:
     """e80156d7ca2a54e5: the log helper raised on the same input the gate did."""
-    assert redact_url("http://u:secret@127.0.0.1:99999/mcp?k=v") == "http://127.0.0.1/mcp"
-    assert redact_url("http://localhost:8o82/mcp") == "http://localhost/mcp"
+    assert redact_url("http://u:secret@127.0.0.1:99999/mcp?k=v") == "<unparseable-url>"
+    assert redact_url("http://localhost:8o82/mcp") == "<unparseable-url>"
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        # An unencoded "/" in the password ends the authority: "ab" parses as the
+        # port and "cd@127.0.0.1:9000" lands in the path.
+        "http://svc:ab/cd@127.0.0.1:9000/mcp",
+        # A numeric password head parses as a valid port; the "@" in the path is the tell.
+        "http://svc:1234/cd@127.0.0.1:9000/mcp",
+    ],
+)
+def test_redact_url_never_logs_a_password_split_by_a_slash(url) -> None:
+    out = redact_url(url)
+    assert out == "<unparseable-url>"
+    assert "svc" not in out and "cd" not in out
 
 
 @pytest.mark.asyncio
 async def test_retry_backoff_doubles_then_caps_and_permanent_jumps_to_the_cap() -> None:
-    """H2 (98ce6367a7165158): the doubling and the permanent-failure jump are both
+    """code review 98ce6367a7165158: the doubling and the permanent-failure jump are both
     pinned. Without the jump a config error retries every base_delay forever."""
     failure: list[Exception] = [ConnectionError("refused")]
 
@@ -1079,7 +1095,7 @@ async def test_retry_backoff_doubles_then_caps_and_permanent_jumps_to_the_cap() 
 
 @pytest.mark.asyncio
 async def test_close_cancels_the_retry_task_itself() -> None:
-    """H3 (e0f2e0288a223955): close() clears _task either way, so assert on the task.
+    """code review e0f2e0288a223955: close() clears _task either way, so assert on the task.
     Without the cancel the task keeps retrying against torn-down state."""
     calls: list[float] = []
 

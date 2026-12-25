@@ -443,7 +443,7 @@ async def test_health_callback_exception_never_propagates(
     assert src._token_healthy is False
 
 
-# ── scoped-mcp-hardening part 4: V1 (renewal retry), V2 (re-auth gate) ───────
+# ── renewal retry and the re-auth gate ─────────────────────────────────────────
 
 
 class _StopLoop(Exception):
@@ -501,7 +501,7 @@ def _drive_renewal(
 def test_a_failed_renewal_is_retried_well_before_the_lease_ends(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """V1 (8baab13a2d5fadae): one failure at 2/3 of a 3600 s lease used to wait another
+    """code review 8baab13a2d5fadae: one failure at 2/3 of a 3600 s lease used to wait another
     2400 s, so the token expired at 3600 s while health still read healthy."""
     src = _make_source(monkeypatch)
     renew = MagicMock(side_effect=[RuntimeError("blip"), {"auth": {"lease_duration": 3600}}])
@@ -512,6 +512,27 @@ def test_a_failed_renewal_is_retried_well_before_the_lease_ends(
     assert snapshots[1]["token_healthy"] is True
     assert snapshots[1]["consecutive_failures"] == 0
     assert renew.call_count == 2
+
+
+def test_the_retry_backoff_doubles_from_30_and_caps_at_300(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With ample time left, the retry sleeps are exactly 30, 60, 120, 240, 300, 300."""
+    from scoped_mcp import credentials_vault as cv
+
+    src = _make_source(monkeypatch)
+    monkeypatch.setattr(cv.time, "time", lambda: 1000.0)
+    src._last_renewal_ok_ts = 1000.0
+    src._token_lease_duration = 10**6
+    seen = []
+    for failures in range(1, 7):
+        src._consecutive_failures = failures
+        seen.append(src._next_sleep())
+    assert seen == [30, 60, 120, 240, 300, 300]
+    # The half-of-remaining cap still applies to a retry: 200 s left caps it at 100.
+    src._token_lease_duration = 200
+    src._consecutive_failures = 5
+    assert src._next_sleep() == 100
 
 
 def test_retries_never_sleep_past_expiry_and_expiry_reads_unhealthy(
@@ -613,7 +634,7 @@ def test_one_success_resets_the_streak_and_the_schedule(monkeypatch: pytest.Monk
     assert sleeps[-1] == 2400
 
 
-# V2 (e961c2f67448c603): re-login burns a single-use secret_id, so it is opt-in. The
+# code review e961c2f67448c603: re-login burns a single-use secret_id, so it is opt-in. The
 # disabled tests asserted only health, so deleting the gate survived, and under that
 # mutant the suite sent the test secret_id to vault.example.com. These assert on the login.
 

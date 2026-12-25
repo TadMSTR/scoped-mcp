@@ -15,11 +15,12 @@ gate and ops-alert delivery. From a code review of 1.25.0.
 - **A forwarded run id is attributed only when the launch record binds it.** The broker
   reads `<launch_records_dir>/<agent_type>-<task_id[:8]>.json` and accepts the presented
   `X-Forge-Run-Id`/`X-Forge-Task-Id` only when the record's `agent`, `run_id` and
-  `task_id` match the broker's agent type and both ids. Before, the first agent to present a
-  run id became that run's owner. A call that isn't bound (no task id, no record, an
+  `task_id` match the broker's agent type and both ids. A call that isn't bound (no task id, no record, an
   unreadable, non-regular, oversized or malformed record, or a mismatch) is attributed to
   nothing, as an interactive session is, and the broker logs `session_attribution_unbound`
-  once per run with a reason code. A missing record is re-read at most once a second, since
+  once per run with a reason code. `scoped_mcp_status` reports `session_binding`, the runs
+  bound since start, when the last one bound, and the unbound runs by reason, so a broker
+  that binds nothing is visible. A missing record is re-read at most once a second, since
   the dispatcher writes it just after starting the session. Attribution stays fail-open.
 - **New optional manifest setting `session.launch_records_dir`**, default
   `~/.claude/comms/artifacts/task-launches`. It must be an absolute or `~` path.
@@ -34,7 +35,8 @@ gate and ops-alert delivery. From a code review of 1.25.0.
   doubling to 300 s and never sleeping past half the time the token has left. The normal
   renewal keeps its 2/3-lease interval with a 60 s floor, and never sleeps past the
   estimated expiry. A token past its estimated expiry reads `token_healthy: false`,
-  whatever the failure count, and the health-change callback fires on that edge.
+  whatever the failure count. The health-change callback fires on that edge when a renewal
+  attempt completes past it.
 
 ### Fixed
 - **A malformed loopback URL no longer stops the broker.** An out-of-range or non-numeric
@@ -42,7 +44,8 @@ gate and ops-alert delivery. From a code review of 1.25.0.
   dependency gate, outside the per-module error handling, so the whole broker failed to
   start. Such a URL now reads as "not ready", that module is `failed_init`, and the rest
   load. The URL-redaction helper for the gate's log lines no longer raises on the same
-  input.
+  input, and logs a placeholder instead of a partial URL, since a bad port can be part of a
+  password.
 
 ### Tests
 - The binding's accepted and refused cases, including links, FIFOs, oversized and

@@ -1,10 +1,7 @@
 """Run-id binding to the dispatcher's launch record, and the one verdict every sink reads.
 
-scoped-mcp-hardening part 4 (S1-S3). Before 1.26.0 the first agent to present a run id
-became its owner: run ids are readable from task-launches/ by any same-uid agent, and the
-registry's owner guard protects only a row that already exists. A run id now counts only
-when task-dispatcher's record ``<agent>-<task8>.json`` names this broker's agent, that run
-id and that task id. The P-numbers are the rows of the build's S1 probe table.
+A run id counts only when task-dispatcher's record ``<agent>-<task8>.json`` names this
+broker's agent, that run id and that task id.
 """
 
 from __future__ import annotations
@@ -77,15 +74,15 @@ def use_registry(monkeypatch, registry):
     return registry
 
 
-# -- the binding (probe table P1-P23) -----------------------------------------
+# -- the binding -------------------------------------------------------------
 
 
-def test_p1_a_matching_record_binds(records):
+def test_a_matching_record_binds(records):
     write_record(records, "developer")
     assert session.bind_run_id("developer", RUN, TASK) is None
 
 
-def test_p2_no_task_id_is_unbound_without_reading(records, monkeypatch):
+def test_no_task_id_is_unbound_without_reading(records, monkeypatch):
     write_record(records, "developer")
     opened = []
     monkeypatch.setattr(session.os, "open", lambda *a, **k: opened.append(a) or 1 / 0)
@@ -93,44 +90,44 @@ def test_p2_no_task_id_is_unbound_without_reading(records, monkeypatch):
     assert opened == []
 
 
-def test_p3_no_record_is_missing(records):
+def test_no_record_is_missing(records):
     assert session.bind_run_id("developer", RUN, TASK) == "missing"
 
 
-def test_p4_a_record_naming_another_agent_is_a_mismatch(records):
+def test_a_record_naming_another_agent_is_a_mismatch(records):
     path = records / f"developer-{TASK[:8]}.json"
     path.write_text(json.dumps({"agent": "sysadmin", "run_id": RUN, "task_id": TASK}))
     assert session.bind_run_id("developer", RUN, TASK) == "mismatch"
 
 
-def test_p5_another_agents_launch_does_not_bind_this_agent(records):
+def test_another_agents_launch_does_not_bind_this_agent(records):
     write_record(records, "sysadmin")
     assert session.bind_run_id("developer", RUN, TASK) == "missing"
 
 
-def test_p6_a_different_run_id_is_a_mismatch(records):
+def test_a_different_run_id_is_a_mismatch(records):
     write_record(records, "developer", run_id=OTHER_RUN)
     assert session.bind_run_id("developer", RUN, TASK) == "mismatch"
 
 
-def test_p7_a_different_task_id_under_the_same_prefix_is_a_mismatch(records):
+def test_a_different_task_id_under_the_same_prefix_is_a_mismatch(records):
     same_prefix = TASK[:8] + "-ffff-4fff-8fff-ffffffffffff"
     write_record(records, "developer", task_id=same_prefix)
     assert session.bind_run_id("developer", RUN, TASK) == "mismatch"
 
 
-def test_p8_a_symlink_is_not_followed(records, tmp_path):
+def test_a_symlink_is_not_followed(records, tmp_path):
     target = write_record(tmp_path, "developer")
     (records / target.name).symlink_to(target)
     assert session.bind_run_id("developer", RUN, TASK) == "not_regular"
 
 
-def test_p9_a_directory_is_not_regular(records):
+def test_a_directory_is_not_regular(records):
     (records / f"developer-{TASK[:8]}.json").mkdir()
     assert session.bind_run_id("developer", RUN, TASK) == "not_regular"
 
 
-def test_p10_a_fifo_does_not_block_the_call(records):
+def test_a_fifo_does_not_block_the_call(records):
     fifo = records / f"developer-{TASK[:8]}.json"
     os.mkfifo(fifo)
     result: list = []
@@ -147,12 +144,12 @@ def test_p10_a_fifo_does_not_block_the_call(records):
     assert result == ["not_regular"]
 
 
-def test_p11_an_oversized_record_is_refused(records):
+def test_an_oversized_record_is_refused(records):
     write_record(records, "developer", pad="x" * session.MAX_RECORD_BYTES)
     assert session.bind_run_id("developer", RUN, TASK) == "too_large"
 
 
-def test_p11_the_read_is_bounded_to_one_byte_past_the_cap(records, monkeypatch):
+def test_the_read_is_bounded_to_one_byte_past_the_cap(records, monkeypatch):
     write_record(records, "developer")
     reads: list[int] = []
     real_read = os.read
@@ -166,7 +163,7 @@ def test_p11_the_read_is_bounded_to_one_byte_past_the_cap(records, monkeypatch):
     assert reads == [session.MAX_RECORD_BYTES + 1]
 
 
-def test_p11_a_record_exactly_at_the_cap_is_read(records):
+def test_a_record_exactly_at_the_cap_is_read(records):
     record = {"agent": "developer", "run_id": RUN, "task_id": TASK}
     body = json.dumps(record)
     padded = body[:-1] + " " * (session.MAX_RECORD_BYTES - len(body)) + "}"
@@ -176,7 +173,7 @@ def test_p11_a_record_exactly_at_the_cap_is_read(records):
 
 
 @pytest.mark.parametrize("content", [b"{not json", b"[1, 2]", b"\xff\xfe\x00", b"null"])
-def test_p12_malformed_records_are_refused(records, content):
+def test_malformed_records_are_refused(records, content):
     (records / f"developer-{TASK[:8]}.json").write_bytes(content)
     assert session.bind_run_id("developer", RUN, TASK) == "bad_json"
 
@@ -192,12 +189,12 @@ def test_p12_malformed_records_are_refused(records, content):
         {"agent": "Developer", "run_id": RUN, "task_id": TASK},
     ],
 )
-def test_p13_missing_or_wrongly_typed_fields_are_a_mismatch(records, record):
+def test_missing_or_wrongly_typed_fields_are_a_mismatch(records, record):
     (records / f"developer-{TASK[:8]}.json").write_text(json.dumps(record))
     assert session.bind_run_id("developer", RUN, TASK) == "mismatch"
 
 
-def test_p14_an_unreadable_directory_is_eacces_not_missing(records, monkeypatch):
+def test_an_unreadable_directory_is_eacces_not_missing(records, monkeypatch):
     """Giving brokers their own OS users is planned. If they then lose read
     access to the records, the reason must say so rather than look like a missing file."""
 
@@ -208,7 +205,7 @@ def test_p14_an_unreadable_directory_is_eacces_not_missing(records, monkeypatch)
     assert session.bind_run_id("developer", RUN, TASK) == "eacces"
 
 
-async def test_p15_a_permission_error_still_lets_the_call_through(records, monkeypatch):
+async def test_a_permission_error_still_lets_the_call_through(records, monkeypatch):
     write_record(records, "developer")
     present(monkeypatch)
     use_registry(monkeypatch, _Registry())
@@ -222,7 +219,7 @@ async def test_p15_a_permission_error_still_lets_the_call_through(records, monke
     assert await mw(ctx, "t", {}, AsyncMock(return_value="ran")) == "ran"
 
 
-def test_p16_a_record_written_after_the_first_call_binds_later(records, monkeypatch):
+def test_a_record_written_after_the_first_call_binds_later(records, monkeypatch):
     clock = [1000.0]
     monkeypatch.setattr(session.time, "monotonic", lambda: clock[0])
     assert session.bind_run_id("developer", RUN, TASK) == "missing"
@@ -231,7 +228,7 @@ def test_p16_a_record_written_after_the_first_call_binds_later(records, monkeypa
     assert session.bind_run_id("developer", RUN, TASK) is None
 
 
-def test_p17_a_miss_flood_reads_the_file_once_per_interval(records, monkeypatch):
+def test_a_miss_flood_reads_the_file_once_per_interval(records, monkeypatch):
     clock = [1000.0]
     monkeypatch.setattr(session.time, "monotonic", lambda: clock[0])
     opens = []
@@ -242,7 +239,7 @@ def test_p17_a_miss_flood_reads_the_file_once_per_interval(records, monkeypatch)
     assert len(opens) == 1
 
 
-def test_p18_an_upper_cased_header_binds_and_is_carried_lower_case(records, monkeypatch):
+def test_an_upper_cased_header_binds_and_is_carried_lower_case(records, monkeypatch):
     """Closes bf8f44b6551f4007: a case flip is the same run, never a second row."""
     write_record(records, "developer")
     present(monkeypatch, RUN.upper(), TASK.upper())
@@ -250,7 +247,7 @@ def test_p18_an_upper_cased_header_binds_and_is_carried_lower_case(records, monk
     assert session.call_identity("developer") == (RUN, TASK)
 
 
-def test_p19_an_upper_cased_record_binds(records):
+def test_an_upper_cased_record_binds(records):
     path = records / f"developer-{TASK[:8]}.json"
     path.write_text(
         json.dumps({"agent": "developer", "run_id": RUN.upper(), "task_id": TASK.upper()})
@@ -258,7 +255,7 @@ def test_p19_an_upper_cased_record_binds(records):
     assert session.bind_run_id("developer", RUN, TASK) is None
 
 
-async def test_p20_a_memo_hit_is_per_agent(records, monkeypatch):
+async def test_a_memo_hit_is_per_agent(records, monkeypatch):
     """Closes e222c57566da31f7: a run cached for one agent is not handed to another."""
     write_record(records, "developer")
     present(monkeypatch)
@@ -268,8 +265,8 @@ async def test_p20_a_memo_hit_is_per_agent(records, monkeypatch):
     assert [u["agent_id"] for u in reg.upserts] == ["developer-01"]
 
 
-async def test_p21_presenting_another_agents_fresh_run_id_gains_nothing(records, monkeypatch):
-    """The S1 attack. The dispatcher launched developer with RUN/TASK and wrote its record.
+async def test_presenting_another_agents_fresh_run_id_gains_nothing(records, monkeypatch):
+    """The dispatcher launched developer with RUN/TASK and wrote its record.
     sysadmin reads the id and calls first. sysadmin's call is unbound and writes no row;
     developer's first call afterwards binds and owns the run."""
     write_record(records, "developer")
@@ -283,7 +280,7 @@ async def test_p21_presenting_another_agents_fresh_run_id_gains_nothing(records,
     assert [(u["session_id"], u["agent_id"]) for u in reg.upserts] == [(RUN, "developer-01")]
 
 
-async def test_p22_unbound_is_logged_once_per_run_with_a_reason_code_only(records, monkeypatch):
+async def test_unbound_is_logged_once_per_run_with_a_reason_code_only(records, monkeypatch):
     path = records / f"developer-{TASK[:8]}.json"
     path.write_text('{"agent": "developer", "run_id": "SECRET-CONTENT", "task_id": "x"}')
     present(monkeypatch)
@@ -301,7 +298,7 @@ async def test_p22_unbound_is_logged_once_per_run_with_a_reason_code_only(record
 
 
 @pytest.mark.parametrize("agent", ["../x", "a/b", "", "Developer", ".hidden"])
-def test_p23_a_path_like_agent_id_never_touches_the_filesystem(records, monkeypatch, agent):
+def test_a_path_like_agent_id_never_touches_the_filesystem(records, monkeypatch, agent):
     monkeypatch.setattr(session.os, "open", lambda *a, **k: 1 / 0)
     assert session.bind_run_id(agent, RUN, TASK) == "bad_agent"
 
@@ -325,12 +322,14 @@ def test_an_underscore_agent_type_is_a_valid_filename(records):
     assert session.bind_run_id("doc_health", RUN, TASK) is None
 
 
-@pytest.mark.parametrize("agent", ["../escape", "sub/dir"])
+@pytest.mark.parametrize("agent", ["../escape", "sub/dir", "../task-launches"])
 def test_a_name_that_leaves_the_directory_is_refused_even_past_the_agent_check(
     records, monkeypatch, agent
 ):
     """The containment check is independent of the agent-type pattern: with that
-    pattern defeated, a traversing name still never reaches the filesystem."""
+    pattern defeated, a traversing name still never reaches the filesystem.
+    ``../task-launches`` lands in a sibling (``<dir>-deadbeef.json``) whose path still
+    starts with the directory's own name, which a bare prefix check would let through."""
     monkeypatch.setattr(session, "_AGENT_FILENAME_RE", re.compile(r".*"))
     monkeypatch.setattr(session.os, "open", lambda *a, **k: 1 / 0)
     assert session.bind_run_id(agent, RUN, TASK) == "bad_path"
@@ -353,9 +352,109 @@ def test_the_manifest_setting_is_optional_and_must_be_absolute():
         Manifest.model_validate({**base, "session": {"launch_records_dir": "relative/dir"}})
     with pytest.raises(ValueError):
         Manifest.model_validate({**base, "session": {"records": "/x"}})
+    with pytest.raises(ValueError):
+        Manifest.model_validate({**base, "session": {"launch_records_dir": "/runs\x00/x"}})
+    with pytest.raises(ValueError):
+        Manifest.model_validate({**base, "session": {"launch_records_dir": ""}})
 
 
-# -- one verdict for every sink (S2, Q1-Q5) -----------------------------------
+def test_the_agent_type_length_bound(records):
+    """63 characters is the longest agent type that may name a record; 64 is refused."""
+    ok = "a" * 63
+    write_record(records, ok)
+    assert session.bind_run_id(ok, RUN, TASK) is None
+    assert session.bind_run_id("a" * 64, RUN, TASK) == "bad_agent"
+
+
+def test_a_deeply_nested_record_is_bad_json_and_its_miss_is_memoised(records, monkeypatch):
+    """json.loads raises RecursionError, not ValueError, on deep nesting. It must still
+    be a bad_json miss, re-read at most once per interval like any other."""
+    (records / f"developer-{TASK[:8]}.json").write_text("[" * 60000)
+    opens = []
+    real_open = session.os.open
+    monkeypatch.setattr(session.os, "open", lambda *a, **k: opens.append(a) or real_open(*a, **k))
+    assert session.bind_run_id("developer", RUN, TASK) == "bad_json"
+    assert session.bind_run_id("developer", RUN, TASK) == "bad_json"
+    assert len(opens) == 1
+    assert ("developer", RUN, TASK) in session._misses
+
+
+def test_an_unforeseen_error_in_the_check_is_a_memoised_miss(records, monkeypatch):
+    """Whatever escapes the record check is a read_error miss, not an exception that
+    skips the memo and re-reads on every call."""
+    calls = []
+
+    def _boom(*a):
+        calls.append(a)
+        raise RuntimeError("unexpected")
+
+    monkeypatch.setattr(session, "_check_record", _boom)
+    assert session.bind_run_id("developer", RUN, TASK) == "read_error"
+    assert session.bind_run_id("developer", RUN, TASK) == "read_error"
+    assert len(calls) == 1
+
+
+def test_the_filesystem_root_as_the_directory_is_not_bad_path(monkeypatch):
+    """With launch_records_dir "/", the prefix must be "/", not "//"."""
+    session.configure_session("/")
+    monkeypatch.setattr(session, "_read_record", lambda path: (None, "missing"))
+    assert session._check_record("developer", RUN, TASK) == "missing"
+
+
+def test_a_record_as_task_dispatcher_writes_it_binds(records):
+    """The contract with task-dispatcher's write_run_record: the file is
+    ``<agent_type>-<task_id[:8]>.json`` and holds at least ``agent``, ``run_id`` and
+    ``task_id`` among its other fields. A record of that shape, extra fields included,
+    must bind; dropping or renaming any of the three must not."""
+    record = {
+        "run_id": RUN,
+        "task_id": TASK,
+        "agent": "developer",
+        "launched_by": "dispatcher",
+        "run_as_user": None,
+        "launcher": "claude",
+        "workflow_mode": "semi-auto",
+        "build_name": None,
+        "started": "2026-12-25T14:06:05Z",
+        "pid": 4242,
+        "pid_start_ticks": 123456,
+        "child_pid": 4243,
+        "child_pid_start_ticks": 123457,
+        "ended": None,
+        "exit_code": None,
+        "log_path": "/tmp/run.log",
+    }
+    path = records / f"developer-{TASK[:8]}.json"
+    path.write_text(json.dumps(record))
+    assert session.bind_run_id("developer", RUN, TASK) is None
+    for field in ("agent", "run_id", "task_id"):
+        session._reset_for_tests()
+        session.configure_session(str(records))
+        renamed = {(f"{k}_" if k == field else k): v for k, v in record.items()}
+        path.write_text(json.dumps(renamed))
+        assert session.bind_run_id("developer", RUN, TASK) == "mismatch", field
+
+
+def test_binding_health_counts_bound_and_unbound_runs(records, monkeypatch):
+    assert session.binding_health() == {"bound_runs": 0, "last_bound_at": None, "unbound_runs": {}}
+    write_record(records, "developer")
+    present(monkeypatch)
+    assert session.call_identity("developer") == (RUN, TASK)
+    assert session.call_identity("developer") == (RUN, TASK)
+    present(monkeypatch, run_id=OTHER_RUN)
+    assert session.call_identity("developer") == (None, None)
+    assert session.call_identity("developer") == (None, None)
+    present(monkeypatch, task_id="00000000-0000-4000-8000-000000000000")
+    session._misses.clear()
+    session._unbound_logged.clear()
+    assert session.call_identity("developer") == (None, None)
+    health = session.binding_health()
+    assert health["bound_runs"] == 1
+    assert isinstance(health["last_bound_at"], float)
+    assert health["unbound_runs"] == {"mismatch": 1, "missing": 1}
+
+
+# -- one verdict for every sink ----------------------------------------------
 
 
 def _sinks(monkeypatch, registry) -> tuple[dict, dict, dict]:
@@ -410,24 +509,24 @@ def _carried(record, span, headers) -> tuple:
     )
 
 
-def test_q1_bound_with_the_registry_off_reaches_every_sink(records, monkeypatch):
+def test_bound_with_the_registry_off_reaches_every_sink(records, monkeypatch):
     write_record(records, "developer")
     present(monkeypatch)
     assert _carried(*_sinks(monkeypatch, _Registry(enabled=False))) == ((RUN, TASK),) * 3
 
 
-def test_q2_unbound_reaches_no_sink(records, monkeypatch):
+def test_unbound_reaches_no_sink(records, monkeypatch):
     present(monkeypatch)
     assert _carried(*_sinks(monkeypatch, _Registry(enabled=False))) == ((None, None),) * 3
 
 
-def test_q2_another_agents_record_reaches_no_sink(records, monkeypatch):
+def test_another_agents_record_reaches_no_sink(records, monkeypatch):
     write_record(records, "sysadmin")
     present(monkeypatch)
     assert _carried(*_sinks(monkeypatch, _Registry())) == ((None, None),) * 3
 
 
-def test_q3_an_owner_guard_refusal_reaches_no_sink(records, monkeypatch):
+def test_an_owner_guard_refusal_reaches_no_sink(records, monkeypatch):
     """Closes 547fa2cb1b4005b1: the registry refused the id, so the audit log, the span
     and the upstream must not record it either."""
     write_record(records, "developer")
@@ -435,13 +534,13 @@ def test_q3_an_owner_guard_refusal_reaches_no_sink(records, monkeypatch):
     assert _carried(*_sinks(monkeypatch, _Registry(upsert_ok=False))) == ((None, None),) * 3
 
 
-def test_q4_bound_and_accepted_reaches_every_sink(records, monkeypatch):
+def test_bound_and_accepted_reaches_every_sink(records, monkeypatch):
     write_record(records, "developer")
     present(monkeypatch)
     assert _carried(*_sinks(monkeypatch, _Registry())) == ((RUN, TASK),) * 3
 
 
-def test_q5_a_sink_outside_the_chain_binds_for_itself(records, monkeypatch):
+def test_a_sink_outside_the_chain_binds_for_itself(records, monkeypatch):
     present(monkeypatch)
     assert session.call_identity("developer") == (None, None)
     write_record(records, "developer")
@@ -462,7 +561,7 @@ async def test_the_verdict_does_not_outlive_its_call(records, monkeypatch):
     assert session.call_identity("developer") == (None, None)
 
 
-# -- the deployed header path (S3) --------------------------------------------
+# -- the deployed header path ------------------------------------------------
 
 
 def _free_port() -> int:
@@ -511,12 +610,12 @@ def _call_who(url: str, headers: dict[str, str]) -> dict:
     return asyncio.run(go())
 
 
-def test_s3_the_ids_are_read_from_real_request_headers(identity_server):
+def test_the_ids_are_read_from_real_request_headers(identity_server):
     """Kills 590e6219613e5215 / 0cdce60460910311: a misspelt header constant, or a _header
     that returns None, would make the deployed transport attribute nothing."""
     got = _call_who(identity_server, {"X-Forge-Run-Id": RUN, "X-Forge-Task-Id": TASK})
     assert got == {"run_id": RUN, "task_id": TASK}
 
 
-def test_s3_no_headers_reads_nothing_control(identity_server):
+def test_no_headers_reads_nothing_control(identity_server):
     assert _call_who(identity_server, {}) == {"run_id": None, "task_id": None}

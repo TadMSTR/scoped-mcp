@@ -495,7 +495,7 @@ def test_url_query_stripping_keeps_text_without_a_url_query() -> None:
     )
 
 
-# ── scoped-mcp-hardening part 4: H4, H5 ───────────────────────────────────────
+# ── startup() errors on first start and on a self-heal retry ───────────────────
 
 
 def _startup_failing_module(messages: list[str]) -> type[ToolModule]:
@@ -523,7 +523,7 @@ def _url_secret_message(marker: str) -> str:
 
 @pytest.mark.usefixtures("_filters")
 async def test_module_startup_error_is_redacted_in_status(agent_ctx: AgentContext) -> None:
-    """H4 (58815ef7b35d422c): the lifespan's startup() failure is screened before it is
+    """code review 58815ef7b35d422c: the lifespan's startup() failure is screened before it is
     stored, so scoped_mcp_status never returns URL userinfo, a query token or a known
     secret value."""
     module_cls = _startup_failing_module([_url_secret_message("lifespan")])
@@ -557,7 +557,7 @@ def _capture_retry(registry: Any) -> tuple[list[Any], list[dict], Any]:
 
 @pytest.mark.usefixtures("_filters")
 async def test_selfheal_retry_startup_error_is_redacted(agent_ctx: AgentContext) -> None:
-    """H5a (cdaf128753434cf3): the retry path's failed_startup branch screens too."""
+    """code review cdaf128753434cf3: the retry path's failed_startup branch screens too."""
     from scoped_mcp import registry
 
     retry, health, capture = _capture_retry(registry)
@@ -582,7 +582,7 @@ async def test_selfheal_retry_startup_error_is_redacted(agent_ctx: AgentContext)
 
 
 async def test_a_recovered_instance_carries_its_manifest_key(agent_ctx: AgentContext) -> None:
-    """H5b (cdaf128753434cf3): the agent-bus signing hook looks proxied tools up by
+    """code review cdaf128753434cf3: the agent-bus signing hook looks proxied tools up by
     _manifest_key, so the instance the retry builds must have it, not only the first."""
     from scoped_mcp import registry
 

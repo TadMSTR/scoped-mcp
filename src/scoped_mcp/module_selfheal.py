@@ -104,13 +104,17 @@ def redact_url(url: str) -> str:
         parts = urlsplit(url)
     except ValueError:
         return "<unparseable-url>"
-    netloc = parts.hostname or ""
     try:
         port = parts.port
     except ValueError:
         # A non-numeric or out-of-range port. A logging helper must never take
-        # startup down, so the bad port is dropped from the logged form.
-        port = None
+        # startup down. The port may be the head of a password holding an
+        # unencoded "/", with its tail in the path, so nothing of it is rebuilt.
+        return "<unparseable-url>"
+    if "@" in parts.path:
+        # An "@" after the authority is a userinfo split by a "/" in the password.
+        return "<unparseable-url>"
+    netloc = parts.hostname or ""
     if port is not None:
         netloc = f"{netloc}:{port}"
     return urlunsplit((parts.scheme, netloc, parts.path, "", ""))
