@@ -1009,11 +1009,12 @@ def audited(tool_name: str) -> Callable:
 
             _inject_session_id_to_current_span(session_id)
 
-            # The dispatcher run and task this call belongs to, validated UUIDs or None.
-            # Attribution only: they are recorded here and never gate anything.
-            from .session import read_run_identity
+            # The dispatcher run and task this call belongs to, or None. The session
+            # module's per-call verdict, so a run id the launch-record binding or the
+            # registry's owner guard refused is never recorded. Attribution only.
+            from .session import call_identity
 
-            run_id, task_id = read_run_identity()
+            run_id, task_id = call_identity(agent_id)
 
             log_kwargs: dict[str, Any] = {
                 "tool": tool_name,

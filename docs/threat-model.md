@@ -83,13 +83,38 @@ Per-request async DNS resolution (`_resolve_and_check`) validates all resolved I
 <a id="forwarded-correlation-ids"></a>
 `forward_identity: true` sends an upstream the run, task and session ids of each call
 (`X-Forge-Run-Id`, `X-Forge-Task-Id`, `X-Forge-Session-Id`). They are **attribution, not
-authorization**. scoped-mcp itself takes the run and task ids from its own inbound request
-headers, which any client holding the broker's bearer token can set, and the upstream trusts
-anything holding *its* token. In a single-OS-user deployment a process that can read either
-token can forge any id. Neither scoped-mcp nor an upstream may gate a decision on these
-values: they are validated for shape (UUIDs, a bounded session id), recorded in audit logs and
-spans, and nothing else. Forwarding is off by default so a third-party upstream never receives
-them unless the operator opts in per module.
+authorization**. Neither scoped-mcp nor an upstream may gate a decision on these values: they
+are recorded in the session registry, audit logs and spans, forwarded, and nothing else.
+Forwarding is off by default so a third-party upstream never receives them unless the operator
+opts in per module.
+
+scoped-mcp takes the run and task ids from its own inbound request headers (or `FORGE_RUN_ID` /
+`FORGE_TASK_ID` on stdio), which any client holding the broker's bearer token can set. Run ids
+are also readable by any process running as the dispatcher's user, in its launch records. Up to
+v1.25.0 the first agent to present a run id became its owner, so an agent that read another
+agent's fresh run id and called first took over that run's attribution. The registry's owner
+guard protected only a row that already existed.
+
+Since v1.26.0 a run id is **bound to the dispatcher's launch record**. The broker reads
+`<launch_records_dir>/<AGENT_ID>-<task_id[:8]>.json` (default
+`~/.claude/comms/artifacts/task-launches`, the `session.launch_records_dir` manifest setting)
+and accepts the run id only when the record's `agent`, `run_id` and `task_id` equal the broker's
+own `AGENT_ID` and the two presented ids, compared in lower case. Every other outcome is
+*unbound* and records NULL, as an interactive session does: no task id, no record, an unreadable
+record, a link or any other non-regular file (the read uses `O_NOFOLLOW` and `O_NONBLOCK`), a
+record over 64 KiB, malformed JSON, or a mismatch. The broker logs
+`session_attribution_unbound` once per run with a reason code (`missing`, `eacces`,
+`not_regular`, `too_large`, `bad_json`, `mismatch`, `no_task_id`, `bad_agent`), never the
+file's contents. A miss is re-read at most once a second, because the dispatcher writes the
+record just after it starts the session. The audit record, the OTel span and the forwarded
+headers all read the same per-call verdict, so none of them records an id the binding or the
+registry's owner guard refused. Attribution stays fail-open: an unbound call still runs.
+
+**Residual.** The launch records are files the agents' own OS user can write. An agent can still
+forge or overwrite a record and then claim a run, so binding turns "read an id and send it" into
+a tamper in the dispatcher's directory, which is not prevented. Closing it needs per-agent uids
+(forge's agent-isolation work). When brokers get their own uids they also need read access to
+the records, or every call goes unbound with reason `eacces`.
 
 **mcp_proxy result attributes (v1.20.0)**
 `result_attributes` reads a proxied result after the call to count values onto the audit

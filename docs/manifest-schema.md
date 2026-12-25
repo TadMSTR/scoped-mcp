@@ -17,6 +17,7 @@ explicit override are not affected.
 | `modules` | object | yes | Map of module name → module config (at least one required) |
 | `credentials` | object | no | Credential source config (defaults to `source: env`) |
 | `content_limits` | object | no | Size limits on content forwarded from upstreams. See [content_limits](#content_limits) (v1.19.0) |
+| `session` | object | no | Session attribution. See [session](#session) (v1.26.0) |
 
 ## Module config
 
@@ -95,13 +96,14 @@ With `forward_identity: true`, each proxied call adds three request headers, bui
 
 | Header | Value | Sent when |
 |---|---|---|
-| `X-Forge-Run-Id` | the dispatcher run id this call arrived with | it validated as a UUID |
-| `X-Forge-Task-Id` | the task-queue task id this call arrived with | it validated as a UUID |
+| `X-Forge-Run-Id` | the dispatcher run id this call arrived with | the launch record binds it to this agent (v1.26.0) |
+| `X-Forge-Task-Id` | the task-queue task id this call arrived with | the same binding holds |
 | `X-Forge-Session-Id` | this broker's per-client session id (the audit `session_id`) | it matches `[A-Za-z0-9._:-]{1,128}` |
 
 A missing or invalid value is omitted, never sent empty. The run and task ids are the ones
 scoped-mcp already reads from its own inbound `X-Forge-Run-Id` / `X-Forge-Task-Id` headers
-(or `FORGE_RUN_ID` / `FORGE_TASK_ID` on stdio). The default is off: an upstream receives
+(or `FORGE_RUN_ID` / `FORGE_TASK_ID` on stdio), and only once the launch record binds them
+(see [session](#session)). The default is off: an upstream receives
 these ids only when its manifest block asks for them, which matters for a third-party
 upstream. `scoped-mcp validate` refuses a block whose static `headers` name any of the three
 while `forward_identity` is true, since a static value would mask the real one. On a stdio
@@ -253,6 +255,21 @@ state_backend:
   type: dragonfly
   url: "redis://:${REDIS_PASSWORD}@127.0.0.1:6379/0"
 ```
+
+## session
+
+```yaml
+session:
+  launch_records_dir: ~/.claude/comms/artifacts/task-launches   # the default
+```
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `launch_records_dir` | string | `~/.claude/comms/artifacts/task-launches` | Absolute path (or `~`-relative, expanded for the broker's user) to task-dispatcher's launch records. A forwarded run id is attributed only when `<dir>/<AGENT_ID>-<task_id[:8]>.json` names this broker's agent, that run id and that task id (v1.26.0) |
+
+A call whose run id the record doesn't bind is attributed to nothing: no `sessions` row, and
+null `run_id`/`task_id` in the audit record, the span and the forwarded headers. See the
+[threat model](threat-model.md#forwarded-correlation-ids).
 
 ## rate_limits
 

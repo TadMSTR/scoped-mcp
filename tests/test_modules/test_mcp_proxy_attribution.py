@@ -34,6 +34,35 @@ RUN = "11111111-2222-4333-8444-555555555555"
 TASK = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
 
 
+TASK2 = "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff"
+
+
+def _write_record(records_dir: pathlib.Path, agent: str, run: str, task: str) -> None:
+    (records_dir / f"{agent}-{task[:8]}.json").write_text(
+        json.dumps({"agent": agent, "run_id": run, "task_id": task})
+    )
+
+
+@pytest.fixture(autouse=True)
+def launch_records(tmp_path, monkeypatch):
+    """Launch records binding RUN/TASK to every agent id these tests use.
+
+    Since 1.26.0 a sink records a run id only when the dispatcher's launch record binds
+    it to the broker's agent, so the forwarding tests need the record a real launch has.
+    "unknown" is the agent id @audited reports for a bare function with no module.
+    """
+    from scoped_mcp import session
+
+    session._reset_for_tests()
+    records_dir = tmp_path / "task-launches"
+    records_dir.mkdir()
+    session.configure_session(str(records_dir))
+    for agent in ("test-agent", "a", "unknown"):
+        _write_record(records_dir, agent, RUN, TASK)
+    yield records_dir
+    session._reset_for_tests()
+
+
 @pytest.fixture
 def agent_ctx() -> AgentContext:
     return AgentContext(agent_id="test-agent", agent_type="test")
@@ -183,12 +212,15 @@ def proxy_session_header(mod: McpProxyModule) -> str | None:
     return mod._identity_headers().get(cfg.SESSION_ID_HEADER)
 
 
-def test_each_call_gets_its_own_ids(agent_ctx, echo_upstream, monkeypatch):
+def test_each_call_gets_its_own_ids(agent_ctx, echo_upstream, monkeypatch, launch_records):
     """The transport is built per call: a later call must not reuse an earlier call's id."""
+    _write_record(launch_records, "test-agent", TASK, TASK2)
     mod = _module(agent_ctx, echo_upstream, forward_identity=True)
     monkeypatch.setenv("FORGE_RUN_ID", RUN)
+    monkeypatch.setenv("FORGE_TASK_ID", TASK)
     first, _ = _received(mod)
     monkeypatch.setenv("FORGE_RUN_ID", TASK)
+    monkeypatch.setenv("FORGE_TASK_ID", TASK2)
     second, _ = _received(mod)
     assert (first["x-forge-run-id"], second["x-forge-run-id"]) == (RUN, TASK)
 
@@ -627,9 +659,19 @@ def test_tool_error_records_carry_them_too(monkeypatch):
     async def boom() -> str:
         raise RuntimeError("x")
 
-    (record,) = _audited_fn(boom, monkeypatch, RUN, None)
+    (record,) = _audited_fn(boom, monkeypatch, RUN, TASK)
     assert record["event"] == "tool_error"
-    assert (record["run_id"], record["task_id"]) == (RUN, None)
+    assert (record["run_id"], record["task_id"]) == (RUN, TASK)
+
+
+def test_a_run_id_without_its_task_id_is_not_recorded(monkeypatch):
+    """A run id is bound through its task's launch record: alone, it records nothing."""
+
+    async def ok() -> str:
+        return "fine"
+
+    (record,) = _audited_fn(ok, monkeypatch, RUN, None)
+    assert record["run_id"] is None and record["task_id"] is None
 
 
 def test_absent_ids_are_null(monkeypatch):

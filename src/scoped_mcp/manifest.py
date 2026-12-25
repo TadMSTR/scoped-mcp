@@ -356,6 +356,28 @@ class AuditConfig(BaseModel):
         return self
 
 
+class SessionConfig(BaseModel):
+    """Session attribution configuration (see ``session.py``)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    # Directory holding task-dispatcher's launch records (<agent>-<task8>.json). A
+    # forwarded run id is attributed only when the record there binds it to this
+    # broker's agent. None means forge's default, ~/.claude/comms/artifacts/task-launches.
+    launch_records_dir: str | None = None
+
+    @field_validator("launch_records_dir")
+    @classmethod
+    def _absolute_dir(cls, v: str | None) -> str | None:
+        if v is None:
+            return v
+        if not v or "\x00" in v or not os.path.isabs(os.path.expanduser(v)):
+            raise ValueError(
+                "session.launch_records_dir must be an absolute path (or start with ~)"
+            )
+        return v
+
+
 class ArgumentFilterRule(BaseModel):
     """A single argument-content filter rule from the manifest."""
 
@@ -574,6 +596,7 @@ class Manifest(BaseModel):
     response_filters: list[ResponseFilterRule] | None = None
     hitl: HitlConfig | None = None
     audit: AuditConfig | None = None
+    session: SessionConfig = SessionConfig()
     content_limits: ContentLimitsConfig = ContentLimitsConfig()
 
     @field_validator("agent_type")

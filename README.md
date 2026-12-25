@@ -610,13 +610,14 @@ for a `required` failure, the missing property names, and only when they are ide
 
 **Run and task attribution upstream** (v1.20.0) — `forward_identity: true` on an HTTP
 `mcp_proxy` block sends the upstream this call's `X-Forge-Run-Id`, `X-Forge-Task-Id` (each
-only when it is a valid UUID) and `X-Forge-Session-Id` (the broker's per-client session id),
+only when the dispatcher's launch record binds it to this agent, since v1.26.0) and `X-Forge-Session-Id` (the broker's per-client session id),
 so an upstream's own audit trail can say which run and task a call belonged to. On a stdio
 block it is ignored with one `mcp_proxy_forward_identity_ignored` warning. Off by
 default; attribution only, never authorization (see the
 [threat model](docs/threat-model.md#forwarded-correlation-ids)). scoped-mcp's own
 `tool_call`/`tool_error`/`scope_violation` records carry `run_id` and `task_id`, and the OTel
-span carries `forge.run_id` / `forge.task_id`, whether or not forwarding is on.
+span carries `forge.run_id` / `forge.task_id`, whether or not forwarding is on, under the same
+binding.
 
 **Result attributes** (v1.20.0) — `result_attributes` counts values from a proxied tool's
 result onto its audit record and span, e.g. which qmd collections a `qmd_query` returned
@@ -1030,6 +1031,16 @@ guarantees. All are off by default; enable per-agent in the manifest:
   Without them, attribution silently does nothing — by design, but invisible
   unless you know to look for it.
 
+  *Binding to the launch record* (v1.26.0). A presented run id counts only when
+  the dispatcher's launch record `<agent>-<task_id[:8]>.json` in
+  `session.launch_records_dir` (default `~/.claude/comms/artifacts/task-launches`)
+  names this broker's agent, that run id and that task id. Otherwise the call is
+  unattributed and the broker logs `session_attribution_unbound` once per run,
+  with a reason code. One agent can no longer claim another agent's run by
+  presenting its id first. See the
+  [threat model](docs/threat-model.md#forwarded-correlation-ids) for what this
+  does not stop.
+
   *Why headers, not environment variables.* Under the HTTP transport, scoped-mcp
   is one long-lived process per agent — it never sees the environment of the
   CLI child that launched any individual run, so reading `os.environ` for a
@@ -1049,7 +1060,8 @@ guarantees. All are off by default; enable per-agent in the manifest:
   *Two things that look like bugs and aren't:*
   - An interactive (non-dispatcher) session produces no `sessions` row and a
     NULL `session_id`. Correct — there is no launcher-minted identity to
-    record.
+    record. The same holds for a run id without its task id, or one whose
+    launch record doesn't bind it (`session_attribution_unbound`).
   - `sessions.status` stays `"active"` forever. Read it as "last seen at
     `last_seen_at`", never as "running now". Session closure is tracked
     separately (vikunja#602).

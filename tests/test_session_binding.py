@@ -1,0 +1,474 @@
+"""Run-id binding to the dispatcher's launch record, and the one verdict every sink reads.
+
+scoped-mcp-hardening part 4 (S1-S3). Before 1.26.0 the first agent to present a run id
+became its owner: run ids are readable from task-launches/ by any same-uid agent, and the
+registry's owner guard protects only a row that already exists. A run id now counts only
+when task-dispatcher's record ``<agent>-<task8>.json`` names this broker's agent, that run
+id and that task id. The P-numbers are the rows of the build's S1 probe table.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import errno
+import json
+import os
+import socket
+import threading
+import time
+from typing import Any
+from unittest.mock import AsyncMock
+
+import pytest
+import structlog
+
+from scoped_mcp import session
+from scoped_mcp.audit import audited
+from scoped_mcp.identity import AgentContext
+
+RUN = "11111111-2222-4333-8444-555555555555"
+TASK = "deadbeef-0000-4111-8222-333333333333"
+OTHER_RUN = "99999999-8888-4777-8666-555555555555"
+
+
+@pytest.fixture(autouse=True)
+def records(monkeypatch, tmp_path):
+    session._reset_for_tests()
+    monkeypatch.delenv("FORGE_RUN_ID", raising=False)
+    monkeypatch.delenv("FORGE_TASK_ID", raising=False)
+    records_dir = tmp_path / "task-launches"
+    records_dir.mkdir()
+    session.configure_session(str(records_dir))
+    yield records_dir
+    session._reset_for_tests()
+
+
+def write_record(records_dir, agent, run_id=RUN, task_id=TASK, **extra) -> Any:
+    path = records_dir / f"{agent}-{task_id[:8]}.json"
+    path.write_text(json.dumps({"run_id": run_id, "task_id": task_id, "agent": agent, **extra}))
+    return path
+
+
+def present(monkeypatch, run_id=RUN, task_id=TASK) -> None:
+    values = {session.RUN_ID_HEADER: run_id, session.TASK_ID_HEADER: task_id}
+    monkeypatch.setattr(session, "_header", lambda name: values.get(name))
+
+
+class _Registry:
+    def __init__(self, enabled=True, upsert_ok=True):
+        self.enabled = enabled
+        self._upsert_ok = upsert_ok
+        self.upserts: list[dict] = []
+
+    async def upsert_session(self, **kw):
+        self.upserts.append(kw)
+        return self._upsert_ok
+
+    async def insert_session_task(self, **kw):
+        return True
+
+
+def use_registry(monkeypatch, registry):
+    async def _get_registry():
+        return registry
+
+    monkeypatch.setattr("scoped_mcp.registry_db.get_registry", _get_registry)
+    return registry
+
+
+# -- the binding (probe table P1-P23) -----------------------------------------
+
+
+def test_p1_a_matching_record_binds(records):
+    write_record(records, "developer")
+    assert session.bind_run_id("developer", RUN, TASK) is None
+
+
+def test_p2_no_task_id_is_unbound_without_reading(records, monkeypatch):
+    write_record(records, "developer")
+    opened = []
+    monkeypatch.setattr(session.os, "open", lambda *a, **k: opened.append(a) or 1 / 0)
+    assert session.bind_run_id("developer", RUN, None) == "no_task_id"
+    assert opened == []
+
+
+def test_p3_no_record_is_missing(records):
+    assert session.bind_run_id("developer", RUN, TASK) == "missing"
+
+
+def test_p4_a_record_naming_another_agent_is_a_mismatch(records):
+    path = records / f"developer-{TASK[:8]}.json"
+    path.write_text(json.dumps({"agent": "sysadmin", "run_id": RUN, "task_id": TASK}))
+    assert session.bind_run_id("developer", RUN, TASK) == "mismatch"
+
+
+def test_p5_another_agents_launch_does_not_bind_this_agent(records):
+    write_record(records, "sysadmin")
+    assert session.bind_run_id("developer", RUN, TASK) == "missing"
+
+
+def test_p6_a_different_run_id_is_a_mismatch(records):
+    write_record(records, "developer", run_id=OTHER_RUN)
+    assert session.bind_run_id("developer", RUN, TASK) == "mismatch"
+
+
+def test_p7_a_different_task_id_under_the_same_prefix_is_a_mismatch(records):
+    same_prefix = TASK[:8] + "-ffff-4fff-8fff-ffffffffffff"
+    write_record(records, "developer", task_id=same_prefix)
+    assert session.bind_run_id("developer", RUN, TASK) == "mismatch"
+
+
+def test_p8_a_symlink_is_not_followed(records, tmp_path):
+    target = write_record(tmp_path, "developer")
+    (records / target.name).symlink_to(target)
+    assert session.bind_run_id("developer", RUN, TASK) == "not_regular"
+
+
+def test_p9_a_directory_is_not_regular(records):
+    (records / f"developer-{TASK[:8]}.json").mkdir()
+    assert session.bind_run_id("developer", RUN, TASK) == "not_regular"
+
+
+def test_p10_a_fifo_does_not_block_the_call(records):
+    os.mkfifo(records / f"developer-{TASK[:8]}.json")
+    assert session.bind_run_id("developer", RUN, TASK) == "not_regular"
+
+
+def test_p11_an_oversized_record_is_refused(records):
+    write_record(records, "developer", pad="x" * session.MAX_RECORD_BYTES)
+    assert session.bind_run_id("developer", RUN, TASK) == "too_large"
+
+
+def test_p11_a_record_that_grows_after_fstat_is_read_only_to_the_cap(records, monkeypatch):
+    """The read is bounded even if the size check is raced."""
+    write_record(records, "developer")
+    real_fstat = os.fstat
+    reads: list[int] = []
+    real_read = os.read
+
+    def small_fstat(fd):
+        st = real_fstat(fd)
+        return os.stat_result((st.st_mode, *st[1:6], 10, *st[7:]))
+
+    def counting_read(fd, n):
+        reads.append(n)
+        return b"{" + b" " * session.MAX_RECORD_BYTES + b"}"
+
+    monkeypatch.setattr(session.os, "fstat", small_fstat)
+    monkeypatch.setattr(session.os, "read", counting_read)
+    assert session.bind_run_id("developer", RUN, TASK) == "too_large"
+    assert reads == [session.MAX_RECORD_BYTES + 1]
+    monkeypatch.setattr(session.os, "read", real_read)
+
+
+@pytest.mark.parametrize("content", [b"{not json", b"[1, 2]", b"\xff\xfe\x00", b"null"])
+def test_p12_malformed_records_are_refused(records, content):
+    (records / f"developer-{TASK[:8]}.json").write_bytes(content)
+    assert session.bind_run_id("developer", RUN, TASK) == "bad_json"
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        {"run_id": RUN, "task_id": TASK},
+        {"agent": "developer", "task_id": TASK},
+        {"agent": "developer", "run_id": RUN},
+        {"agent": "developer", "run_id": 7, "task_id": TASK},
+        {"agent": ["developer"], "run_id": RUN, "task_id": TASK},
+        {"agent": "Developer", "run_id": RUN, "task_id": TASK},
+    ],
+)
+def test_p13_missing_or_wrongly_typed_fields_are_a_mismatch(records, record):
+    (records / f"developer-{TASK[:8]}.json").write_text(json.dumps(record))
+    assert session.bind_run_id("developer", RUN, TASK) == "mismatch"
+
+
+def test_p14_an_unreadable_directory_is_eacces_not_missing(records, monkeypatch):
+    """Giving brokers their own OS users is planned. If they then lose read
+    access to the records, the reason must say so rather than look like a missing file."""
+
+    def denied(*args, **kwargs):
+        raise OSError(errno.EACCES, "Permission denied")
+
+    monkeypatch.setattr(session.os, "open", denied)
+    assert session.bind_run_id("developer", RUN, TASK) == "eacces"
+
+
+async def test_p15_a_permission_error_still_lets_the_call_through(records, monkeypatch):
+    write_record(records, "developer")
+    present(monkeypatch)
+    use_registry(monkeypatch, _Registry())
+
+    def denied(*args, **kwargs):
+        raise PermissionError(errno.EACCES, "Permission denied")
+
+    monkeypatch.setattr(session.os, "open", denied)
+    mw = session.SessionAttributionMiddleware()
+    ctx = AgentContext(agent_id="developer", agent_type="developer")
+    assert await mw(ctx, "t", {}, AsyncMock(return_value="ran")) == "ran"
+
+
+def test_p16_a_record_written_after_the_first_call_binds_later(records, monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(session.time, "monotonic", lambda: clock[0])
+    assert session.bind_run_id("developer", RUN, TASK) == "missing"
+    write_record(records, "developer")
+    clock[0] += session.MISS_RECHECK_SECONDS
+    assert session.bind_run_id("developer", RUN, TASK) is None
+
+
+def test_p17_a_miss_flood_reads_the_file_once_per_interval(records, monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(session.time, "monotonic", lambda: clock[0])
+    opens = []
+    real_open = os.open
+    monkeypatch.setattr(session.os, "open", lambda *a, **k: opens.append(a) or real_open(*a, **k))
+    for _ in range(100):
+        assert session.bind_run_id("developer", RUN, TASK) == "missing"
+    assert len(opens) == 1
+
+
+def test_p18_an_upper_cased_header_binds_and_is_carried_lower_case(records, monkeypatch):
+    """Closes bf8f44b6551f4007: a case flip is the same run, never a second row."""
+    write_record(records, "developer")
+    present(monkeypatch, RUN.upper(), TASK.upper())
+    assert session.read_run_identity() == (RUN, TASK)
+    assert session.call_identity("developer") == (RUN, TASK)
+
+
+def test_p19_an_upper_cased_record_binds(records):
+    path = records / f"developer-{TASK[:8]}.json"
+    path.write_text(
+        json.dumps({"agent": "developer", "run_id": RUN.upper(), "task_id": TASK.upper()})
+    )
+    assert session.bind_run_id("developer", RUN, TASK) is None
+
+
+async def test_p20_a_memo_hit_is_per_agent(records, monkeypatch):
+    """Closes e222c57566da31f7: a run cached for one agent is not handed to another."""
+    write_record(records, "developer")
+    present(monkeypatch)
+    reg = use_registry(monkeypatch, _Registry())
+    assert await session.attribute_current_call("developer") == RUN
+    assert await session.attribute_current_call("sysadmin") is None
+    assert [u["agent_id"] for u in reg.upserts] == ["developer"]
+
+
+async def test_p21_presenting_another_agents_fresh_run_id_gains_nothing(records, monkeypatch):
+    """The S1 attack. The dispatcher launched developer with RUN/TASK and wrote its record.
+    sysadmin reads the id and calls first. sysadmin's call is unbound and writes no row;
+    developer's first call afterwards binds and owns the run."""
+    write_record(records, "developer")
+    present(monkeypatch)
+    reg = use_registry(monkeypatch, _Registry())
+
+    assert await session.attribute_current_call("sysadmin") is None
+    assert reg.upserts == []
+
+    assert await session.attribute_current_call("developer") == RUN
+    assert [(u["session_id"], u["agent_id"]) for u in reg.upserts] == [(RUN, "developer")]
+
+
+async def test_p22_unbound_is_logged_once_per_run_with_a_reason_code_only(records, monkeypatch):
+    path = records / f"developer-{TASK[:8]}.json"
+    path.write_text('{"agent": "developer", "run_id": "SECRET-CONTENT", "task_id": "x"}')
+    present(monkeypatch)
+    use_registry(monkeypatch, _Registry())
+    clock = [1000.0]
+    monkeypatch.setattr(session.time, "monotonic", lambda: clock[0])
+    with structlog.testing.capture_logs() as logs:
+        for _ in range(5):
+            await session.attribute_current_call("developer")
+            clock[0] += session.MISS_RECHECK_SECONDS
+    unbound = [e for e in logs if e["event"] == "session_attribution_unbound"]
+    assert len(unbound) == 1
+    assert unbound[0]["reason"] == "mismatch"
+    assert "SECRET-CONTENT" not in repr(logs)
+
+
+@pytest.mark.parametrize("agent", ["../x", "a/b", "", "Developer", ".hidden"])
+def test_p23_a_path_like_agent_id_never_touches_the_filesystem(records, monkeypatch, agent):
+    monkeypatch.setattr(session.os, "open", lambda *a, **k: 1 / 0)
+    assert session.bind_run_id(agent, RUN, TASK) == "bad_agent"
+
+
+def test_the_default_directory_is_forges(monkeypatch, tmp_path):
+    session._reset_for_tests()
+    monkeypatch.setenv("HOME", str(tmp_path))
+    assert session._launch_records_dir() == tmp_path / ".claude/comms/artifacts/task-launches"
+
+
+def test_the_manifest_setting_is_optional_and_must_be_absolute():
+    from scoped_mcp.manifest import Manifest
+
+    base = {"agent_type": "a", "modules": {"x": {}}}
+    assert Manifest.model_validate(base).session.launch_records_dir is None
+    m = Manifest.model_validate({**base, "session": {"launch_records_dir": "~/runs"}})
+    assert m.session.launch_records_dir == "~/runs"
+    with pytest.raises(ValueError):
+        Manifest.model_validate({**base, "session": {"launch_records_dir": "relative/dir"}})
+    with pytest.raises(ValueError):
+        Manifest.model_validate({**base, "session": {"records": "/x"}})
+
+
+# -- one verdict for every sink (S2, Q1-Q5) -----------------------------------
+
+
+def _sinks(monkeypatch, registry) -> tuple[dict, dict, dict]:
+    """One call through attribution -> OTel -> @audited -> mcp_proxy identity headers.
+
+    That is server._build_middleware's order: SessionAttributionMiddleware runs before
+    OtelMiddleware, and both wrap the @audited tool, inside which mcp_proxy builds its
+    upstream headers. Returns (audit record, span attributes, upstream headers).
+    """
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    from scoped_mcp.contrib.otel import OtelMiddleware
+    from scoped_mcp.modules.mcp_proxy import McpProxyModule
+
+    use_registry(monkeypatch, registry)
+    ctx = AgentContext(agent_id="developer", agent_type="developer")
+    sent: dict = {}
+
+    class _Mod:
+        agent_ctx = ctx
+
+        async def tool(self):
+            # The real method, unbound: constructing the module would discover tools
+            # over the network, and only agent_ctx is read here.
+            sent.update(McpProxyModule._identity_headers(self))
+            return "ok"
+
+    fn = audited("developer_tool")(_Mod().tool)
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    otel = OtelMiddleware(tracer_provider=provider)
+    attribution = session.SessionAttributionMiddleware()
+
+    async def call():
+        return await attribution(ctx, "developer_tool", {}, lambda: otel(ctx, "t", {}, fn))
+
+    with structlog.testing.capture_logs() as logs:
+        assert asyncio.run(call()) == "ok"
+    (record,) = [e for e in logs if e["event"] == "tool_call"]
+    (span,) = exporter.get_finished_spans()
+    return record, dict(span.attributes), sent
+
+
+def _carried(record, span, headers) -> tuple:
+    return (
+        (record["run_id"], record["task_id"]),
+        (span.get("forge.run_id"), span.get("forge.task_id")),
+        (headers.get("X-Forge-Run-Id"), headers.get("X-Forge-Task-Id")),
+    )
+
+
+def test_q1_bound_with_the_registry_off_reaches_every_sink(records, monkeypatch):
+    write_record(records, "developer")
+    present(monkeypatch)
+    assert _carried(*_sinks(monkeypatch, _Registry(enabled=False))) == ((RUN, TASK),) * 3
+
+
+def test_q2_unbound_reaches_no_sink(records, monkeypatch):
+    present(monkeypatch)
+    assert _carried(*_sinks(monkeypatch, _Registry(enabled=False))) == ((None, None),) * 3
+
+
+def test_q2_another_agents_record_reaches_no_sink(records, monkeypatch):
+    write_record(records, "sysadmin")
+    present(monkeypatch)
+    assert _carried(*_sinks(monkeypatch, _Registry())) == ((None, None),) * 3
+
+
+def test_q3_an_owner_guard_refusal_reaches_no_sink(records, monkeypatch):
+    """Closes 547fa2cb1b4005b1: the registry refused the id, so the audit log, the span
+    and the upstream must not record it either."""
+    write_record(records, "developer")
+    present(monkeypatch)
+    assert _carried(*_sinks(monkeypatch, _Registry(upsert_ok=False))) == ((None, None),) * 3
+
+
+def test_q4_bound_and_accepted_reaches_every_sink(records, monkeypatch):
+    write_record(records, "developer")
+    present(monkeypatch)
+    assert _carried(*_sinks(monkeypatch, _Registry())) == ((RUN, TASK),) * 3
+
+
+def test_q5_a_sink_outside_the_chain_binds_for_itself(records, monkeypatch):
+    present(monkeypatch)
+    assert session.call_identity("developer") == (None, None)
+    write_record(records, "developer")
+    session._misses.clear()
+    assert session.call_identity("developer") == (RUN, TASK)
+
+
+def test_the_verdict_does_not_outlive_its_call(records, monkeypatch):
+    write_record(records, "developer")
+    present(monkeypatch)
+    use_registry(monkeypatch, _Registry(upsert_ok=False))
+    ctx = AgentContext(agent_id="developer", agent_type="developer")
+    asyncio.run(session.SessionAttributionMiddleware()(ctx, "t", {}, AsyncMock()))
+    assert session._call_identity.get() is None
+
+
+# -- the deployed header path (S3) --------------------------------------------
+
+
+def _free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+@pytest.fixture(scope="module")
+def identity_server():
+    """A real streamable-HTTP FastMCP server whose tool returns read_run_identity()."""
+    import uvicorn
+    from fastmcp import FastMCP
+
+    app = FastMCP("identity")
+
+    @app.tool
+    def who() -> dict:
+        run_id, task_id = session.read_run_identity()
+        return {"run_id": run_id, "task_id": task_id}
+
+    port = _free_port()
+    server = uvicorn.Server(
+        uvicorn.Config(app.http_app(), host="127.0.0.1", port=port, log_level="warning")
+    )
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    for _ in range(100):
+        if server.started:
+            break
+        time.sleep(0.05)
+    yield f"http://127.0.0.1:{port}/mcp"
+    server.should_exit = True
+    thread.join(timeout=5)
+
+
+def _call_who(url: str, headers: dict[str, str]) -> dict:
+    from fastmcp import Client
+    from fastmcp.client.transports import StreamableHttpTransport
+
+    async def go():
+        async with Client(StreamableHttpTransport(url, headers=headers)) as client:
+            result = await client.call_tool("who", {})
+            return result.structured_content
+
+    return asyncio.run(go())
+
+
+def test_s3_the_ids_are_read_from_real_request_headers(identity_server):
+    """Kills 590e6219613e5215 / 0cdce60460910311: a misspelt header constant, or a _header
+    that returns None, would make the deployed transport attribute nothing."""
+    got = _call_who(identity_server, {"X-Forge-Run-Id": RUN, "X-Forge-Task-Id": TASK})
+    assert got == {"run_id": RUN, "task_id": TASK}
+
+
+def test_s3_no_headers_reads_nothing_control(identity_server):
+    assert _call_who(identity_server, {}) == {"run_id": None, "task_id": None}
