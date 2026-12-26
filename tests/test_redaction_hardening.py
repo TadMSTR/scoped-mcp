@@ -713,6 +713,9 @@ def test_r3_free_text_credentials_are_redacted(text: str, secret: str) -> None:
         "Authorization: Basic",
         "skip-ant-colony",
         "github_pat_",
+        'curl -H "Authorization: Bearer $GITEA_TOKEN" https://h/x',
+        "curl -H 'Authorization: token ${GH_TOKEN}' https://h/x",
+        "Authorization: ${{ secrets.TOKEN }}",
     ],
 )
 def test_r3_prose_without_a_credential_is_unchanged(text: str) -> None:

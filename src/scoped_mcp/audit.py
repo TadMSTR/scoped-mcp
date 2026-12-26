@@ -256,13 +256,16 @@ _ANTHROPIC_KEY_RE = re.compile(r"\bsk-ant-[A-Za-z0-9_-]{20,}+")
 # line, a header dump in an exception. The credential after the optional scheme goes,
 # whatever the scheme (Basic, token, none). The key-name pass cannot see a header inside a
 # string. A scheme word with nothing after it (`Authorization: Basic`) is not taken for the
-# credential. A quote may be backslash-escaped (a JSON header dump inside a string). `<`
+# credential, nor is a shell or template variable reference (`$TOKEN`, `${{ secrets.X }}`),
+# which is most of what forge's audit logs hold here. A quote may be backslash-escaped (a
+# JSON header dump inside a string). `<`
 # ends the credential, so a value another pass already replaced
 # (`<redacted-bearer>`) is not matched again.
 _AUTH_HEADER_LINE_RE = re.compile(
     r"(?i)(?P<pre>\bauthorization\b(?:\\?+[\"'])?+\s*+[:=]\s*+(?:\\?+[\"'])?+"
     r"(?:[A-Za-z][A-Za-z0-9-]*+\s++)?+)"
     r"(?!(?:basic|bearer|token|digest|negotiate)(?![^\s\"'\\,;<]))"
+    r"(?!\$)"
     r"[^\s\"'\\,;<]++"
 )
 # Vault service tokens (new hvs./hvb./hvr. format and legacy s./b./r. format).
