@@ -5,6 +5,50 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.28.0] — 2026-12-26
+
+Fixes in the built-in modules: credentials, outbound text, resource limits and scope
+checks, plus tests that pin module tool modes and scoping on the outgoing request. From a
+code review of the modules and of 1.27.0.
+
+### Changed
+- **`http_proxy` resolves each service's `credential_key` at startup.** The key is read
+  from the manifest's credential source (env, secrets file or Vault) like any required
+  credential, and its value joins the by-value redaction set. Before, the key was never
+  loaded, so requests went out without their `Authorization` header. **A manifest whose
+  key is not set now fails that module at startup** with a `CredentialError` naming the key.
+  Module authors can declare config-derived keys with the new `credential_keys(config)`
+  classmethod on `ToolModule`; the default returns the class lists, so existing modules are
+  unchanged.
+- **`filesystem` has a size limit and reads and writes regular files only.**
+  `max_file_bytes` (default 10 MiB, bytes on disk) bounds `read_file` and `write_file`. A
+  FIFO, socket or device node under the agent root is refused without blocking.
+- **`sqlite` queries are bounded.** `query` returns at most `max_rows` rows (default 1000)
+  and `max_result_bytes` of data (default 10 MiB), and now returns
+  `{"rows": [...], "truncated": bool}` instead of a bare list. Any statement still running
+  after `max_query_seconds` (default 10) is aborted. SQL parsing runs off the event loop.
+- **`influxdb` no longer accepts the `=~` and `!~` filter ops.** They never produced valid
+  Flux. The `query` description no longer says strings are JSON-escaped.
+- **`grafana` `create_alert_rule` applies `allowed_datasources`.** Every query in a rule's
+  `data` must name an allowed datasource or a server-side expression. With no allowlist,
+  only expression-only rules are accepted, the same as `query_datasource`.
+
+### Fixed
+- **`ntfy` sends non-ASCII titles and tags.** It publishes as JSON to the server root
+  (ntfy's "Publish as JSON"), so a title such as `Backup done — 3 errors` is delivered
+  instead of failing as an ASCII header value.
+- **`influxdb` parses annotated CSV per table, with quoting.** A quoted value holding a
+  comma stays one field, each table's own header is used, and an in-band error table is
+  raised as an error instead of being returned as data. Rows no longer carry the empty-named
+  annotation column.
+
+### Security
+- **`slack_webhook` and `discord_webhook` agent text notifies no one.** Slack text has `&`,
+  `<` and `>` escaped, so no mention or link can be formed; Discord posts carry
+  `allowed_mentions: {"parse": []}`.
+- **`ecosystem.config.js` sets `filter_env: true` on every app**, so `pm2 start` passes
+  each broker only its own `env` block, not the starting shell's environment.
+
 ## [1.27.0] — 2026-12-26
 
 Wider audit redaction for credential names and free-text credential shapes, validation of

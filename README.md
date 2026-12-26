@@ -483,6 +483,10 @@ flowchart LR
 | `filesystem` | `PrefixScope` — `agents/{agent_id}/` | `read_file`, `list_dir` | `write_file`, `delete_file` |
 | `sqlite` | Per-agent DB file — `{db_dir}/agent_{agent_id}.db` | `query`, `list_tables` | `execute`, `create_table` |
 
+Both have size and time limits with defaults (`max_file_bytes`; `max_rows`,
+`max_result_bytes`, `max_query_seconds`). See
+[manifest-schema.md](docs/manifest-schema.md#limits-and-allowlists-in-the-other-built-in-modules).
+
 ### Notifications
 
 Notification modules are **write-only by design** — every agent needs to send alerts, but no agent should see webhook URLs, SMTP passwords, or API tokens.
@@ -494,6 +498,9 @@ Notification modules are **write-only by design** — every agent needs to send 
 | `matrix` | Matrix homeserver | Access token | Room allowlist |
 | `slack_webhook` | Slack incoming webhook | Webhook URL | One webhook = one channel |
 | `discord_webhook` | Discord webhook | Webhook URL | One webhook = one channel |
+
+Since v1.28.0, agent text sent through `slack_webhook` or `discord_webhook` notifies no one:
+`@everyone`, `@here`, channel, role and user mentions, and Slack links, are shown as text.
 
 ### Proxy
 
