@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import socket
+import stat
 import threading
 import time
 from pathlib import Path
@@ -101,6 +102,16 @@ async def test_write_cap_counts_encoded_bytes_not_characters(fs: FilesystemModul
     assert len(content) <= CAP < len(content.encode("utf-8"))
     with pytest.raises(ValueError, match="18 bytes"):
         await fs.write_file("a.txt", content)
+
+
+@pytest.mark.asyncio
+async def test_new_file_is_owner_only_whatever_the_umask(fs: FilesystemModule) -> None:
+    old = os.umask(0)
+    try:
+        await fs.write_file("a.txt", "x")
+    finally:
+        os.umask(old)
+    assert stat.S_IMODE(os.lstat(_root(fs) / "a.txt").st_mode) == 0o600
 
 
 @pytest.mark.asyncio

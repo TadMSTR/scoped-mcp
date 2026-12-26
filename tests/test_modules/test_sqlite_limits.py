@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import threading
 import time
+import tracemalloc
 
 import pytest
 
@@ -118,6 +119,29 @@ async def test_result_bytes_cap_truncates_at_a_row_boundary(
         "SELECT '€€€x' AS v FROM c"
     )
     assert result == {"rows": [{"v": "€€€x"}] * 2, "truncated": True}
+
+
+@pytest.mark.asyncio
+async def test_rows_past_the_byte_cap_are_never_built(tmp_path, agent_ctx: AgentContext) -> None:
+    """The byte cap bounds memory, not only the returned list.
+
+    51 rows of a 190 kB value against a 200 kB cap: fetched in one batch, all 51 are
+    built (about 9.7 MB) before the cap sees the second. Fetched row by row, at most
+    two exist at once.
+    """
+    mod = _mod(tmp_path, agent_ctx, max_rows=50, max_result_bytes=200_000)
+    tracemalloc.start()
+    try:
+        result = await mod.query(
+            "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 51) "
+            "SELECT zeroblob(190000) AS b FROM c"
+        )
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert len(result["rows"]) == 1
+    assert result["truncated"] is True
+    assert peak < 2_000_000
 
 
 @pytest.mark.asyncio

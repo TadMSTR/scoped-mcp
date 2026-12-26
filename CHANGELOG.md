@@ -22,7 +22,9 @@ code review of the modules and of 1.27.0.
   unchanged.
 - **`filesystem` has a size limit and reads and writes regular files only.**
   `max_file_bytes` (default 10 MiB, bytes on disk) bounds `read_file` and `write_file`. A
-  FIFO, socket or device node under the agent root is refused without blocking.
+  FIFO, socket or device node under the agent root is refused without blocking. **A file
+  `write_file` creates is now mode `0o600`** (owner only, whatever the umask); before, it
+  was `0o666` less the umask, usually `0o644`. An existing file keeps its mode.
 - **`sqlite` queries are bounded.** `query` returns at most `max_rows` rows (default 1000)
   and `max_result_bytes` of data (default 10 MiB), and now returns
   `{"rows": [...], "truncated": bool}` instead of a bare list. Any statement still running

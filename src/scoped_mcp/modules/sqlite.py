@@ -199,23 +199,25 @@ class SqliteModule(ToolModule):
             await self._bound_time(conn)
             try:
                 cursor = await conn.execute(sql, params)
-                # One row past the cap tells a full result from a truncated one.
-                batch = await cursor.fetchmany(self._max_rows + 1)
+                # One row at a time, counted as it arrives: a batch fetch would build
+                # every row of the batch (up to max_rows values of max_result_bytes
+                # each) before the byte cap saw any of them.
+                while (row := await cursor.fetchone()) is not None:
+                    # A row past max_rows tells a full result from a truncated one.
+                    if len(rows) == self._max_rows:
+                        truncated = True
+                        break
+                    record = dict(row)
+                    size = sum(_value_bytes(v) for v in record.values())
+                    if total + size > self._max_result_bytes:
+                        truncated = True
+                        break
+                    total += size
+                    rows.append(record)
             except sqlite3.OperationalError as exc:
                 if str(exc) == "interrupted":
                     raise self._timeout() from None
                 raise
-            for row in batch:
-                if len(rows) == self._max_rows:
-                    truncated = True
-                    break
-                record = dict(row)
-                size = sum(_value_bytes(v) for v in record.values())
-                if total + size > self._max_result_bytes:
-                    truncated = True
-                    break
-                total += size
-                rows.append(record)
         return {"rows": rows, "truncated": truncated}
 
     async def _execute_write(self, sql: str, params: tuple = ()) -> int:
