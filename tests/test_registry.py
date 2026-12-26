@@ -141,6 +141,7 @@ def test_build_server_init_failure_is_isolated(agent_ctx: AgentContext) -> None:
 
     bad_cls = MagicMock()
     bad_cls.required_credentials = []
+    bad_cls.credential_keys.return_value = ([], [])
     bad_cls.optional_credentials = []
     bad_cls.side_effect = ValueError("missing required config field")
 
@@ -219,6 +220,7 @@ def _mock_module_cls():
     """Return a mock module class whose instances report no tools."""
     mock_cls = MagicMock()
     mock_cls.required_credentials = []
+    mock_cls.credential_keys.return_value = ([], [])
     mock_cls.optional_credentials = []
     mock_instance = mock_cls.return_value
     mock_instance.get_tool_methods.return_value = []
@@ -760,6 +762,7 @@ async def test_tool_names_are_single_prefixed(agent_ctx: AgentContext) -> None:
 
     mock_cls = MagicMock()
     mock_cls.required_credentials = []
+    mock_cls.credential_keys.return_value = ([], [])
     mock_cls.optional_credentials = []
 
     mock_instance = _make_mock(agent_ctx)
@@ -1220,6 +1223,7 @@ async def test_build_server_optional_module_init_failure_stays_healthy(
     scoped_mcp_status to unhealthy."""
     bad_cls = MagicMock()
     bad_cls.required_credentials = []
+    bad_cls.credential_keys.return_value = ([], [])
     bad_cls.optional_credentials = []
     bad_cls.side_effect = ConnectionRefusedError("claudebox offline")
 
@@ -1252,6 +1256,7 @@ async def test_build_server_non_optional_init_failure_still_degrades(
     healthy — SMCP-31 must not weaken fault isolation for modules that aren't flagged."""
     bad_cls = MagicMock()
     bad_cls.required_credentials = []
+    bad_cls.credential_keys.return_value = ([], [])
     bad_cls.optional_credentials = []
     bad_cls.side_effect = ValueError("bad config")
 

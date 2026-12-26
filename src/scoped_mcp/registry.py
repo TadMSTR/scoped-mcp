@@ -97,30 +97,35 @@ def _resolve_module_credentials(
     module_cls: type[ToolModule],
     manifest: Manifest,
     vault_bundle: dict[str, str] | None = None,
+    config: dict[str, Any] | None = None,
 ) -> dict[str, str]:
     """Resolve credentials for a single module.
 
-    When the manifest credential source is 'vault', vault_bundle must be the
-    pre-fetched bundle from VaultCredentialSource.fetch(). The bundle is
-    filtered to only the keys this module needs.
+    The keys come from ``module_cls.credential_keys(config)``: the class lists by
+    default, or keys the module derives from its manifest config (http_proxy's
+    per-service ``credential_key``). When the manifest credential source is
+    'vault', vault_bundle must be the pre-fetched bundle from
+    VaultCredentialSource.fetch(). The bundle is filtered to only the keys this
+    module needs.
     """
-    if not module_cls.required_credentials and not module_cls.optional_credentials:
+    required_keys, optional_keys = module_cls.credential_keys(config or {})
+    if not required_keys and not optional_keys:
         return {}
 
     cred_cfg = manifest.credentials
     if cred_cfg.source == "vault":
         credentials = filter_vault_credentials(
             vault_bundle=vault_bundle or {},
-            required_keys=module_cls.required_credentials,
-            optional_keys=module_cls.optional_credentials,
+            required_keys=required_keys,
+            optional_keys=optional_keys,
         )
     else:
         credentials = resolve_credentials(
             source=cred_cfg.source,
-            required_keys=module_cls.required_credentials,
+            required_keys=required_keys,
             file_path=cred_cfg.path,
             strict_permissions=cred_cfg.strict_permissions,
-            optional_keys=module_cls.optional_credentials,
+            optional_keys=optional_keys,
         )
     # Before the module is built with them: an init or startup error that quotes one is
     # then redacted in the ops log, in scoped_mcp_status and in tool errors. Secrets-file
@@ -1328,7 +1333,7 @@ def build_server(
             # failed_init and leaves every other module to load.
             _gate_local_dependency(module_name, module_cfg, ops, gate_budget)
             credentials = _resolve_module_credentials(
-                module_cls, manifest, vault_bundle=vault_bundle
+                module_cls, manifest, vault_bundle=vault_bundle, config=module_cfg.config
             )
             instance = module_cls(
                 agent_ctx=agent_ctx,
@@ -1380,7 +1385,7 @@ def build_server(
 
         def _instantiate() -> ToolModule:
             credentials = _resolve_module_credentials(
-                module_cls, manifest, vault_bundle=vault_bundle
+                module_cls, manifest, vault_bundle=vault_bundle, config=module_cfg.config
             )
             return module_cls(
                 agent_ctx=agent_ctx,

@@ -676,7 +676,7 @@ start partially configured.
 | `matrix` | `MATRIX_HOMESERVER`, `MATRIX_ACCESS_TOKEN` | — |
 | `slack_webhook` | `SLACK_WEBHOOK_URL` | — |
 | `discord_webhook` | `DISCORD_WEBHOOK_URL` | — |
-| `http_proxy` | — (dynamic; see module config) | — |
+| `http_proxy` | each `allowed_services[*].credential_key` (since v1.28.0) | — |
 | `grafana` | `GRAFANA_URL`, `GRAFANA_SERVICE_ACCOUNT_TOKEN` | — |
 | `influxdb` | `INFLUXDB_URL`, `INFLUXDB_TOKEN` | `INFLUXDB_ORG` (overrides `config.org`) |
 

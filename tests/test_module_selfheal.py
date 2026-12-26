@@ -461,6 +461,61 @@ def test_race_regression_module_recovers_without_restart(
     assert events.count("module_recovered") == 1
 
 
+class _ConfigKeyedModule(ToolModule):
+    """Takes its credential key from its manifest config, as http_proxy does."""
+
+    name = "config-keyed"
+    scoping = None
+
+    @classmethod
+    def credential_keys(cls, config: dict[str, Any]) -> tuple[list[str], list[str]]:
+        return [config["key"]], []
+
+    def __init__(self, agent_ctx: Any, credentials: dict, config: dict) -> None:
+        super().__init__(agent_ctx, credentials, config)
+        if credentials.get(config["key"]) != "late-value":
+            raise ValueError("credential not resolved from the manifest config")
+
+    @tool(mode="read")
+    async def ping(self) -> str:
+        return "pong"
+
+
+def test_retry_resolves_credentials_from_the_module_config(
+    agent_ctx: AgentContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The self-heal retry passes the module's manifest config to credential resolution,
+    as the first build does: a config-derived key that appears later lets it recover."""
+    from starlette.testclient import TestClient
+
+    _capture_alerts(monkeypatch)
+    _use_fast_backoff(monkeypatch)
+    monkeypatch.delenv("LATE_KEY", raising=False)
+    manifest = Manifest.model_validate(
+        {
+            "agent_type": "test",
+            "modules": {"keyed": {"type": "config-keyed", "config": {"key": "LATE_KEY"}}},
+        }
+    )
+    with patch(
+        "scoped_mcp.registry._discover_module_classes",
+        return_value=({"config-keyed": _ConfigKeyedModule}, {}),
+    ):
+        server = build_server(agent_ctx, manifest, transport="http")
+
+    with TestClient(server.http_app()) as client:
+        assert client.get("/health").status_code == 503
+        monkeypatch.setenv("LATE_KEY", "late-value")
+        deadline = time.monotonic() + _RECOVERY_TIMEOUT
+        status = 503
+        while time.monotonic() < deadline:
+            status = client.get("/health").status_code
+            if status == 200:
+                break
+            time.sleep(0.05)
+        assert status == 200, "retry never resolved the config-derived credential"
+
+
 def test_degraded_alert_carries_error_type_not_message(
     agent_ctx: AgentContext, monkeypatch: pytest.MonkeyPatch
 ) -> None:

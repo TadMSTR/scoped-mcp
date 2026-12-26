@@ -81,6 +81,16 @@ class ToolModule(ABC):
         self.credentials = credentials
         self.config = config
 
+    @classmethod
+    def credential_keys(cls, config: dict[str, Any]) -> tuple[list[str], list[str]]:
+        """Return the (required, optional) credential keys for one manifest config.
+
+        The registry resolves exactly these keys before the module is built. The
+        default is the class-level lists; override it when the keys depend on the
+        module's config (for example one key per configured upstream service).
+        """
+        return list(cls.required_credentials), list(cls.optional_credentials)
+
     async def startup(self) -> None:  # noqa: B027
         """Called once after the server event loop starts. Override to open
         persistent resources (connections, subprocesses, pools)."""
