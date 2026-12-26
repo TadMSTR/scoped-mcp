@@ -25,7 +25,7 @@ tests that pin wiring a code review found unpinned. From a code review of 1.25.0
   message, a header dump): fine-grained GitHub tokens (`github_pat_…`), Anthropic API keys
   (`sk-ant-…`), and the credential after `Authorization:` or `Proxy-Authorization:` whatever
   its scheme (`Basic`, `token` or none), including JSON-escaped quotes. A scheme word with
-  nothing after it is left alone.
+  nothing after it, and a variable reference (`Bearer $TOKEN`), are left alone.
 - **`mcp_proxy` header names and values are validated.** A name must be a non-empty HTTP
   token; a value must be an ASCII string with no CR, LF, NUL or other control characters
   and no leading or trailing whitespace (for example a `${VAR}` secret read with its
