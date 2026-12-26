@@ -394,7 +394,7 @@ def test_startup_failure_stderr_is_redacted(
     assert token not in err
 
 
-# ── _run_serve hands the HTTP bearer verifier to build_server (#1698) ──
+# ── _run_serve hands the HTTP bearer verifier to build_server ──
 # A mutation run showed `auth=auth` -> `auth=None` survived the suite: the no-token test
 # exits before build_server runs, and the bind test never read the kwarg. A broker then
 # serves /mcp with no bearer check.
@@ -506,7 +506,7 @@ async def test_build_middleware_registers_hitl_for_shadow_only_config(monkeypatc
     assert result["shadow"] is True
 
 
-# ── the OTel branch installs the redacting tracer provider (#1677) ──
+# ── the OTel branch installs the redacting tracer provider ──
 # Deleting the install_tracer_provider() call survived: the existing test checks only the
 # middleware types. Client spans would then export without RedactingSpanExporter.
 
@@ -577,7 +577,8 @@ def test_build_middleware_passes_rate_limit_and_filter_config(monkeypatch) -> No
 
 
 # ── _run_serve puts the manifest's ${VAR} values in the redaction set ──
-# Same fingerprint as #1698: `configure_value_redaction()` without the manifest's names
+# Same class as the bearer-verifier gap above: `configure_value_redaction()` without the
+# manifest's names
 # survived, so a value behind a name that does not look secret logged verbatim.
 
 
@@ -616,3 +617,93 @@ def test_run_serve_redacts_values_behind_manifest_var_names(
     with pytest.raises(SystemExit) as exited:
         handler(signal.SIGTERM, None)
     assert exited.value.code == 0
+
+
+# ── the manifest's shared state reaches the rate limiter ─────────────────────
+# Mutation `state=state` -> `state=build_state_backend("in_process")` survived: the stack
+# test checks only the middleware types. A per-process backend makes every limit
+# per-process, so N brokers on one Dragonfly would each allow the full quota.
+
+
+def test_build_middleware_gives_the_rate_limiter_the_shared_state(monkeypatch) -> None:
+    monkeypatch.delenv("OTEL_EXPORTER_OTLP_ENDPOINT", raising=False)
+    state = _state()
+    mw = _build_middleware(
+        "agent-x", "research", state, RateLimitsConfig(global_limit="5/minute"), None, None
+    )
+    (rate,) = [m for m in mw if isinstance(m, RateLimitMiddleware)]
+    assert rate._state is state
+
+
+# ── _run_serve hands the manifest's audit settings to configure_audit ─────────
+# Mutations `response_filter=_response_filter` -> `None` and `log_args` forced to True
+# survived: no test ran _run_serve with response_filters or audit.log_args set. Checked by
+# effect on a real audited call: the response is filtered and the record has no args.
+
+_AUDIT_MANIFEST = """\
+    agent_type: research
+    modules:
+      filesystem:
+        mode: read
+        config:
+          base_path: {base}
+    response_filters:
+      - name: strip-marker
+        pattern: "w2-response-marker"
+        action: redact
+    audit:
+      log_args: false
+    session:
+      launch_records_dir: {records}
+"""
+
+
+async def test_run_serve_applies_the_manifests_audit_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import patch
+
+    import structlog
+
+    from scoped_mcp import server as server_mod
+    from scoped_mcp import session
+    from scoped_mcp.audit import audited, configure_audit
+    from scoped_mcp.identity import AgentContext
+    from scoped_mcp.state import InProcessBackend
+
+    records = tmp_path / "launch-records"
+    manifest = _write(tmp_path, _AUDIT_MANIFEST.format(base=tmp_path / "agents", records=records))
+    monkeypatch.setenv("AGENT_ID", "dev")
+    monkeypatch.setenv("AGENT_TYPE", "research")
+    monkeypatch.delenv("OTEL_EXPORTER_OTLP_ENDPOINT", raising=False)
+
+    class _Module:
+        agent_ctx = AgentContext(agent_id="dev", agent_type="research")
+
+    async def _tool(self, value: str) -> str:
+        return f"echo w2-response-marker {value}"
+
+    _tool.__name__ = "echo"
+    tool = audited("probe_echo")(_tool)
+    try:
+        with (
+            patch("scoped_mcp.server.configure_logging"),
+            patch("scoped_mcp.server.build_state_backend", return_value=InProcessBackend()),
+            patch("scoped_mcp.server.build_server"),
+            patch("scoped_mcp.server.signal.signal"),
+        ):
+            server_mod._run_serve(argparse.Namespace(manifest=manifest, transport="stdio"))
+        with structlog.testing.capture_logs() as logs:
+            result = await tool(_Module(), value="w2-argument-marker")
+        configured_records_dir = session._launch_records_dir()
+    finally:
+        configure_audit()
+        session.configure_session(None)
+    # The manifest's launch_records_dir reaches the run-id binding, not the default.
+    assert configured_records_dir == records
+    assert "w2-response-marker" not in result, "response_filters were not applied"
+    assert "[REDACTED]" in result
+    records = [r for r in logs if r.get("tool") == "probe_echo" or "args" in r]
+    assert records, f"no audit record was written: {logs}"
+    assert all("args" not in r for r in records), "log_args: false still logged arguments"
+    assert "w2-argument-marker" not in repr(logs)

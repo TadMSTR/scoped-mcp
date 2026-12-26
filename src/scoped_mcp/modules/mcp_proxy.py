@@ -1297,7 +1297,7 @@ class McpProxyModule(ToolModule):
 
                 kwargs = await run_before_hooks(module._manifest_key, upstream_tool_name, kwargs)
 
-            # One deadline for the whole call, reconnect and retry included (#1679).
+            # One deadline for the whole call, reconnect and retry included.
             # asyncio.timeout(None) never fires, so an unset call_timeout changes nothing.
             # Only the deadline this call set is turned into UpstreamTimeout.
             used = [module._client_generation]

@@ -666,6 +666,26 @@ async def test_httpx_errors_keep_their_url_free_route() -> None:
     assert SECRET not in result.content[0].text
 
 
+async def test_httpx_status_error_keeps_the_url_free_route() -> None:
+    """A ConnectError is reconnectable, so it never needed the httpx clause: dropping
+    `_is_httpx_error` from the re-raise survived. An HTTPStatusError is not reconnectable,
+    and its text quotes the request URL, query string and all."""
+    import httpx
+
+    req = httpx.Request("POST", f"http://u.test/mcp?key={SECRET}")
+    resp = httpx.Response(401, request=req)
+    exc = httpx.HTTPStatusError(
+        f"Client error '401 Unauthorized' for url '{req.url}'", request=req, response=resp
+    )
+    assert SECRET in str(exc), "the error text carries no secret: the test proves nothing"
+    client = _client([_tool("leaky")], call_tool=AsyncMock(side_effect=exc))
+    mod = await asyncio.to_thread(_module, {"url": "http://u.test/mcp"}, [_tool("leaky")], client)
+    result = await _via_broker(mod, client)
+    assert result.is_error
+    assert "u.test" not in result.content[0].text
+    assert SECRET not in result.content[0].text
+
+
 def test_upstream_text_helper_is_used_for_is_error_results() -> None:
     """Regression guard: the isError route is unchanged by the D10 wrapper."""
     err = _Result(data=None, content=[TextContent(type="text", text="boom")], is_error=True)

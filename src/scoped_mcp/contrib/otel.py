@@ -76,7 +76,7 @@ def _bounded_list(items: Any, dropped: int) -> Any:
 
 
 class RedactingSpanExporter:
-    """Wraps a SpanExporter; every span leaves with its error text screened (#1677).
+    """Wraps a SpanExporter; every span leaves with its error text screened.
 
     Some spans scoped-mcp does not create carry raw error text. fastmcp's client span
     puts an upstream ``isError`` text in its status and records any client exception

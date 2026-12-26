@@ -255,6 +255,17 @@ def test_an_upper_cased_record_binds(records):
     assert session.bind_run_id("developer", RUN, TASK) is None
 
 
+async def test_case_variants_of_one_run_write_one_lower_case_sessions_row(records, monkeypatch):
+    """bf8f44b6551f4007: the registry sees the canonical id only, so an upper-case copy is
+    the same row, never a second one with its own owner."""
+    write_record(records, "developer")
+    reg = use_registry(monkeypatch, _Registry())
+    for run, task in ((RUN.upper(), TASK.upper()), (RUN, TASK), (RUN.title(), TASK)):
+        present(monkeypatch, run, task)
+        assert await session.attribute_current_call("developer-01", "developer") == RUN
+    assert {u["session_id"] for u in reg.upserts} == {RUN}
+
+
 async def test_a_memo_hit_is_per_agent(records, monkeypatch):
     """Closes e222c57566da31f7: a run cached for one agent is not handed to another."""
     write_record(records, "developer")

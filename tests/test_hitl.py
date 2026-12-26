@@ -1134,7 +1134,7 @@ def _install_registry(monkeypatch, registry):
 
 @pytest.mark.asyncio
 async def test_approval_row_carries_the_session_id(monkeypatch) -> None:
-    """The whole point of #596: a gated call inside a dispatcher-launched run
+    """The point of session attribution: a gated call inside a dispatcher-launched run
     must produce an approval row that joins to a real sessions row."""
     run_id = "11111111-2222-3333-4444-555555555555"
     registry = _install_registry(monkeypatch, _CapturingRegistry())

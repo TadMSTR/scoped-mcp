@@ -104,7 +104,7 @@ def _build_middleware(
             from .contrib.otel import OtelMiddleware, install_tracer_provider
 
             # Every exported span's error text is screened (RedactingSpanExporter),
-            # including fastmcp's client spans for proxied calls (#1677).
+            # including fastmcp's client spans for proxied calls.
             install_tracer_provider()
             middleware.append(OtelMiddleware())
         except ImportError as exc:

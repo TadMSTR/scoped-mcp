@@ -48,6 +48,8 @@ class FakeRegistry:
 
     def __init__(self) -> None:
         self.rows: dict[str, dict[str, Any]] = {}
+        # Every keyword each call received, so a test can read what reached the row.
+        self.resolves: list[dict[str, Any]] = []
 
     async def insert_hitl_approval(self, approval_id, agent_id, tool_name, state, **kw):
         self.rows[approval_id] = {
@@ -55,9 +57,13 @@ class FakeRegistry:
             "tool_name": tool_name,
             "state": state,
             "overdue": False,
+            **kw,
         }
 
     async def resolve_hitl_approval(self, approval_id, state, expected_state=None, **kw):
+        self.resolves.append(
+            {"approval_id": approval_id, "state": state, "expected_state": expected_state, **kw}
+        )
         row = self.rows.get(approval_id)
         if row is None or (expected_state is not None and row["state"] != expected_state):
             return False
@@ -511,7 +517,7 @@ async def test_reconcile_skips_a_malformed_approval_id(outbox):
 
 
 async def test_an_unreadable_tombstone_leaves_the_row_pending(outbox, registry, key):
-    """CR-01 (#115): a state-backend error must not turn a deny into an expiry."""
+    """CR-01 (PR #115): a state-backend error must not turn a deny into an expiry."""
     redis = FakeRedis()
     state = PrefixedState(redis, AGENT)
     mw = _mw(state, "enforce", key, registry)
@@ -713,3 +719,61 @@ async def test_p5_f06_approver_reports_a_failed_marker_write(registry, key, deny
     assert rc == hitl_approver.EXIT_OK
     assert f"{verb}: {aid}" in out.getvalue()
     assert aid in err.getvalue() and "ConnectionError" in err.getvalue()
+
+
+# ── secret-derived values reach persistent sinks only hashed ───────────────────
+# Mutations `token_hash=hash_otp(otp)` -> `token_hash=otp` and a prefix computed from
+# anything but the canonical digest survived: the fake registry dropped token_hash, and
+# the request event's prefix was checked for length only.
+
+
+async def test_registry_row_stores_the_otp_hash_never_the_otp(outbox, registry, key):
+    from scoped_mcp.hitl import _otp_key
+    from scoped_mcp.registry_db import hash_otp
+
+    redis = FakeRedis()
+    state = PrefixedState(redis, AGENT)
+    mw = _mw(state, "enforce", key, registry)
+    aid = await _request(mw, _args(1))
+    otp = await state.get(_otp_key(aid))
+    assert otp, "no OTP was minted: the test proves nothing"
+    stored = registry.rows[aid]["token_hash"]
+    assert stored == hash_otp(otp)
+    assert otp not in stored
+
+
+async def test_requested_prefix_is_the_canonical_argument_digest(outbox, registry, key):
+    from scoped_mcp.hitl import _canonical_args_digest
+
+    redis = FakeRedis()
+    mw = _mw(PrefixedState(redis, AGENT), "enforce", key, registry)
+    args = _args(1)
+    await _request(mw, args)
+    [e] = _events(outbox)
+    assert e["metadata"]["args_sha256_prefix"] == _canonical_args_digest(args)[:12]
+
+
+# ── consuming a signed approval closes its registry row ────────────────────────
+# Only the unsigned route was tested. Mutations `if approval_id:` -> `if approval_id and
+# not signed:` and expected_state "pending" -> "approved" survived, and left the row
+# pending for the reconcile to close as expired.
+
+
+async def test_consuming_a_signed_approval_marks_the_row_consumed(outbox, registry, key):
+    redis = FakeRedis()
+    state = PrefixedState(redis, AGENT)
+    mw = _mw(state, "enforce", key, registry)
+    aid = await _request(mw, _args(1))
+    assert registry.rows[aid]["state"] == "pending"
+    await _approve("enforce", redis, state, key, aid)
+    assert await mw(None, TOOL, _args(1), _executed) == "EXECUTED"
+    assert registry.rows[aid]["state"] == "consumed"
+    consumed = [r for r in registry.resolves if r["approval_id"] == aid]
+    assert consumed == [
+        {
+            "approval_id": aid,
+            "state": "consumed",
+            "expected_state": "pending",
+            "resolved_via": "signed_approver",
+        }
+    ]

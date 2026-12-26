@@ -345,7 +345,8 @@ def test_alert_env_roster_covers_every_variable_ops_alert_reads() -> None:
 def test_ambient_alert_env_does_not_reach_a_test(monkeypatch: pytest.MonkeyPatch) -> None:
     """No alert variable is visible at test start, whatever the operator's shell holds.
 
-    This is the regression guard for #604 itself. Without the autouse fixture,
+    This is the regression guard for the alert-isolation fixture itself. Without the
+    autouse fixture,
     test_alerting_configured_false_when_partial and _when_unset fail under a shell
     that exported SCOPED_MCP_ALERT_NTFY_URL.
     """

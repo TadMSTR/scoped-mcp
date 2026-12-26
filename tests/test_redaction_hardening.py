@@ -441,7 +441,7 @@ def test_add_redaction_values_keeps_env_manifest_and_vault_values() -> None:
         configure_value_redaction(environ={})
 
 
-# ── header-family and bare credential key names (#1759) ──────────────────
+# ── header-family and bare credential key names ──────────────────
 # Proxy-Authorization and Set-Cookie normalised correctly but were neither exact keys
 # nor suffix matches, and bare `auth` / `credentials` were not keys at all. A `Basic
 # <b64>` value matches no value pattern, so the key was the only guard. Each name is
