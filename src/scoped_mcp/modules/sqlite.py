@@ -69,6 +69,13 @@ _ALLOWED_COL_TYPES = {
 DEFAULT_MAX_ROWS = 1000
 DEFAULT_MAX_RESULT_BYTES = 10 * 1024 * 1024
 DEFAULT_MAX_QUERY_SECONDS = 10.0
+# SQLite's default hard limit on one string or blob (SQLITE_MAX_LENGTH). A larger
+# setlimit is silently clamped to it, and one past a C int overflows.
+_SQLITE_MAX_LENGTH = 1_000_000_000
+# Added to the per-value limit for the record SQLite's sorter builds from a whole row
+# (ORDER BY, DISTINCT, GROUP BY): its header is up to 9 bytes per column, and 2000
+# columns (SQLITE_LIMIT_COLUMN's default) fit well inside this.
+_RECORD_HEADROOM = 64 * 1024
 # VM instructions between deadline checks: frequent enough that an abort lands
 # within milliseconds of the deadline, rare enough to cost nothing measurable.
 _PROGRESS_INTERVAL = 1000
@@ -139,10 +146,22 @@ class SqliteModule(ToolModule):
         self._db_file = dir_path / f"agent_{agent_ctx.agent_id}.db"
         self._max_rows = _positive_int(config, "max_rows", DEFAULT_MAX_ROWS)
         self._max_result_bytes = _positive_int(config, "max_result_bytes", DEFAULT_MAX_RESULT_BYTES)
+        if self._max_result_bytes > _SQLITE_MAX_LENGTH:
+            raise ValueError(
+                f"sqlite 'max_result_bytes' must be at most {_SQLITE_MAX_LENGTH} "
+                "(SQLite's largest string or blob)"
+            )
         self._max_seconds = _positive_seconds(
             config, "max_query_seconds", DEFAULT_MAX_QUERY_SECONDS
         )
-        self._read_factory = _length_limited_connection(self._max_result_bytes)
+        # The headroom lets a sort carry a row whose one value is at the cap. It is at
+        # most the cap itself, so no value is ever built past twice max_result_bytes.
+        self._read_factory = _length_limited_connection(
+            min(
+                self._max_result_bytes + min(self._max_result_bytes, _RECORD_HEADROOM),
+                _SQLITE_MAX_LENGTH,
+            )
+        )
 
     def _validate_sql(self, sql: str, read_only: bool) -> None:
         """Parse and validate SQL. Raises ScopeViolation on policy violations.
@@ -194,7 +213,9 @@ class SqliteModule(ToolModule):
         rows: list[dict[str, Any]] = []
         total = 0
         truncated = False
-        async with aiosqlite.connect(self._db_file, factory=self._read_factory) as conn:
+        async with aiosqlite.connect(
+            self._db_file, factory=self._read_factory, timeout=self._max_seconds
+        ) as conn:
             conn.row_factory = aiosqlite.Row
             await self._bound_time(conn)
             try:
@@ -221,7 +242,9 @@ class SqliteModule(ToolModule):
         return {"rows": rows, "truncated": truncated}
 
     async def _execute_write(self, sql: str, params: tuple = ()) -> int:
-        async with aiosqlite.connect(self._db_file) as conn:
+        # The progress handler doesn't run while SQLite waits on another connection's
+        # lock, so that wait gets its own bound (the busy timeout) of the same length.
+        async with aiosqlite.connect(self._db_file, timeout=self._max_seconds) as conn:
             await self._bound_time(conn)
             try:
                 cursor = await conn.execute(sql, params)

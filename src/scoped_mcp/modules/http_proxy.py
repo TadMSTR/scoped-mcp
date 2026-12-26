@@ -17,6 +17,8 @@ Config:
         name (str): service identifier used in tool calls.
         base_url (str): base URL for this service.
         credential_key (str, optional): credential key to inject as a Bearer token.
+            Needs an ``https://`` base_url: a service that sends a credential over
+            plain http is refused at startup.
 
 Required credentials: per service — keys named in allowed_services[*].credential_key.
     Each one is resolved at startup from the manifest's credential source (env,
@@ -194,6 +196,11 @@ class HttpProxyModule(ToolModule):
             base_url = svc["base_url"].rstrip("/")
             if _is_ssrf_target(base_url):
                 raise ValueError(f"Service '{name}' has a blocked base_url: {base_url}")
+            if svc.get("credential_key") and urlparse(base_url).scheme.lower() != "https":
+                raise ValueError(
+                    f"Service '{name}' has a credential_key, so its base_url must be "
+                    "https://: the bearer token would otherwise be sent in cleartext"
+                )
             self._services[name] = {
                 "base_url": base_url,
                 "credential_key": svc.get("credential_key"),

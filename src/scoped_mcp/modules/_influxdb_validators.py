@@ -7,6 +7,7 @@ private (_-prefixed) — do not re-export from __init__.py.
 from __future__ import annotations
 
 import csv
+import io
 import re
 from typing import Any
 
@@ -140,6 +141,9 @@ class FluxQueryError(Exception):
     """InfluxDB answered 200 with an in-band error table instead of results."""
 
 
+_FLUX_ERROR_HEADER = ["", "error", "reference"]
+
+
 def _parse_flux_csv(csv_text: str) -> list[dict[str, Any]]:
     """Parse annotated CSV returned by the InfluxDB v2 query API.
 
@@ -149,14 +153,20 @@ def _parse_flux_csv(csv_text: str) -> list[dict[str, Any]]:
     read with the csv module, so a quoted value holding a comma or newline stays one
     field. The leading annotation column (empty name) is dropped from each row.
 
-    Raises FluxQueryError when a table is Flux's in-band error table (``error`` and
-    ``reference`` columns): that is a failed query, not data.
+    Rows are split only at CR and LF (``newline=""``), the only line breaks InfluxDB's
+    CSV writer quotes. ``str.splitlines`` also splits at U+2028, U+0085, ``\x1c`` and
+    others, which InfluxDB leaves unquoted inside a value, so a stored value holding one
+    could cut its row in two and forge a second row.
+
+    Raises FluxQueryError when a table is Flux's in-band error table, whose header is
+    exactly ``,error,reference``: that is a failed query, not data. A data table that
+    merely has ``error`` and ``reference`` among its columns is data.
     """
     rows: list[dict[str, Any]] = []
     headers: list[str] | None = None
     in_annotations = False
 
-    for record in csv.reader(csv_text.splitlines(keepends=True)):
+    for record in csv.reader(io.StringIO(csv_text, newline="")):
         if not record or all(cell == "" for cell in record):
             headers = None  # blank line: the next table brings its own header
             in_annotations = False
@@ -171,7 +181,7 @@ def _parse_flux_csv(csv_text: str) -> list[dict[str, Any]]:
             headers = record
             continue
         row = {h: v for h, v in zip(headers, record, strict=False) if h != ""}
-        if "error" in headers and "reference" in headers:
+        if headers == _FLUX_ERROR_HEADER:
             message = str(row.get("error", ""))[:500]
             raise FluxQueryError(f"InfluxDB query failed: {message}")
         rows.append(row)

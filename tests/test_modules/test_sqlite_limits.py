@@ -78,6 +78,8 @@ def test_defaults(tmp_path, agent_ctx: AgentContext) -> None:
         ("max_rows", "5"),
         ("max_rows", True),
         ("max_result_bytes", -1),
+        ("max_result_bytes", 2**31),  # audit F-05: past a C int, setlimit overflows
+        ("max_result_bytes", 1_000_000_001),  # past SQLite's hard limit, silently clamped
         ("max_query_seconds", 0),
         ("max_query_seconds", float("inf")),
         ("max_query_seconds", float("nan")),
@@ -219,3 +221,47 @@ async def test_sql_parse_runs_off_the_event_loop(
     finally:
         task.cancel()
     assert ticks >= 10, "the event loop was blocked while sqlglot parsed"
+
+
+def test_max_result_bytes_at_sqlites_hard_limit_is_accepted(
+    tmp_path, agent_ctx: AgentContext
+) -> None:
+    assert _mod(tmp_path, agent_ctx, max_result_bytes=1_000_000_000)._max_result_bytes == (
+        1_000_000_000
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("order", ["ORDER BY n", "ORDER BY n DESC", "ORDER BY b", "GROUP BY n", ""])
+async def test_rows_within_the_byte_cap_survive_a_sort(
+    tmp_path, agent_ctx: AgentContext, order: str
+) -> None:
+    """CR-10: the sorter's record holds a header too, so a value at the cap needs headroom."""
+    mod = _mod(tmp_path, agent_ctx, max_result_bytes=1024)
+    await mod.create_table("t", {"b": "BLOB", "n": "INTEGER"})
+    await mod.execute("INSERT INTO t (b, n) VALUES (zeroblob(1024), 1), (zeroblob(1024), 2)")
+    # One row is exactly the cap (1024 blob bytes), so the second is cut at the boundary.
+    result = await mod.query(f"SELECT b FROM t {order}")
+    assert [len(r["b"]) for r in result["rows"]] == [1024]
+    assert result["truncated"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_wait_on_another_connections_lock_ends_at_the_time_bound(
+    tmp_path, agent_ctx: AgentContext
+) -> None:
+    """CR-11: the progress handler doesn't run during a busy wait; the busy timeout does."""
+    import sqlite3
+
+    mod = _mod(tmp_path, agent_ctx, max_query_seconds=0.3)
+    await mod.create_table("t", {"x": "INTEGER"})
+    holder = sqlite3.connect(mod._db_file, isolation_level=None)
+    try:
+        holder.execute("BEGIN EXCLUSIVE")
+        start = time.monotonic()
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            await mod.execute("INSERT INTO t (x) VALUES (1)")
+        assert time.monotonic() - start < 2  # the default busy timeout is 5 s
+    finally:
+        holder.execute("ROLLBACK")
+        holder.close()

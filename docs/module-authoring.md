@@ -133,13 +133,16 @@ If the keys depend on the module's manifest config, override the `credential_key
 classmethod instead (since v1.28.0). It receives the module's `config` and returns
 `(required, optional)`; the default returns the two class lists. The registry resolves
 exactly those keys, from the same source, before `__init__` runs, so a missing required key
-stops the module at startup and every resolved value joins the by-value redaction set.
-`http_proxy` uses it for its per-service `credential_key`:
+stops the module at startup. Every resolved value joins the by-value redaction set, except
+the values that set skips everywhere: short ones, digit-only ones and bare URL origins. A
+sketch, for a module whose config lists services that each may name a key (`http_proxy`'s
+own version also type-checks each entry and drops duplicates):
 
 ```python
 @classmethod
 def credential_keys(cls, config):
-    keys = [s["credential_key"] for s in config.get("services", []) if s.get("credential_key")]
+    services = config.get("allowed_services", [])
+    keys = [s["credential_key"] for s in services if s.get("credential_key")]
     return keys, []
 ```
 

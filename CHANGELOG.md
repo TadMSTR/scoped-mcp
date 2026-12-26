@@ -16,7 +16,9 @@ code review of the modules and of 1.27.0.
   from the manifest's credential source (env, secrets file or Vault) like any required
   credential, and its value joins the by-value redaction set. Before, the key was never
   loaded, so requests went out without their `Authorization` header. **A manifest whose
-  key is not set now fails that module at startup** with a `CredentialError` naming the key.
+  key is not set now fails that module at startup** with a `CredentialError` naming the key,
+  and **so does a `credential_key` on a service whose `base_url` isn't `https://`**, so the
+  token is never sent in cleartext.
   Module authors can declare config-derived keys with the new `credential_keys(config)`
   classmethod on `ToolModule`; the default returns the class lists, so existing modules are
   unchanged.
@@ -27,8 +29,10 @@ code review of the modules and of 1.27.0.
   was `0o666` less the umask, usually `0o644`. An existing file keeps its mode.
 - **`sqlite` queries are bounded.** `query` returns at most `max_rows` rows (default 1000)
   and `max_result_bytes` of data (default 10 MiB), and now returns
-  `{"rows": [...], "truncated": bool}` instead of a bare list. Any statement still running
-  after `max_query_seconds` (default 10) is aborted. SQL parsing runs off the event loop.
+  `{"rows": [...], "truncated": bool}` instead of a bare list. Any `query` or `execute`
+  statement still running after `max_query_seconds` (default 10) is aborted, and a wait for
+  another connection's lock ends after the same time. `max_result_bytes` above
+  1,000,000,000 is refused. SQL parsing runs off the event loop.
 - **`influxdb` no longer accepts the `=~` and `!~` filter ops.** They never produced valid
   Flux. The `query` description no longer says strings are JSON-escaped.
 - **`grafana` `create_alert_rule` applies `allowed_datasources`.** Every query in a rule's
@@ -40,16 +44,22 @@ code review of the modules and of 1.27.0.
   (ntfy's "Publish as JSON"), so a title such as `Backup done — 3 errors` is delivered
   instead of failing as an ASCII header value.
 - **`influxdb` parses annotated CSV per table, with quoting.** A quoted value holding a
-  comma stays one field, each table's own header is used, and an in-band error table is
-  raised as an error instead of being returned as data. Rows no longer carry the empty-named
+  comma stays one field, rows break only at CR and LF (not at U+2028 or other Unicode line
+  separators inside a value), each table's own header is used, and Flux's in-band error
+  table (header exactly `,error,reference`) is raised as an error instead of being returned
+  as data. Rows no longer carry the empty-named
   annotation column.
 
 ### Security
 - **`slack_webhook` and `discord_webhook` agent text notifies no one.** Slack text has `&`,
-  `<` and `>` escaped, so no mention or link can be formed; Discord posts carry
-  `allowed_mentions: {"parse": []}`.
-- **`ecosystem.config.js` sets `filter_env: true` on every app**, so `pm2 start` passes
-  each broker only its own `env` block, not the starting shell's environment.
+  `<` and `>` escaped, so no mention or masked link (`<url|label>`) can be formed (Slack
+  still links a bare URL); Discord posts carry `allowed_mentions: {"parse": []}`.
+- **`grafana` `create_alert_rule` refuses a case variant of a key it checks**
+  (`DatasourceUID`, `Model`, `UID`, …). Grafana matches JSON keys case-insensitively, so a
+  variant could otherwise name the datasource Grafana uses while the allowlist read another.
+- **`ecosystem.config.js` sets `filter_env: [""]` on every app**, so `pm2 start` passes
+  each broker only its own `env` block, not the starting shell's environment. (`true` does
+  not filter anything in PM2 6.)
 
 ## [1.27.0] — 2026-12-26
 

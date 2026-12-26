@@ -94,7 +94,11 @@ function buildApp(agentType, httpPort) {
     // their stdio children, a manifest ${VAR} missing from the agent's env file
     // resolved from it silently, and `pm2 save` froze it into the dump. The launcher
     // sources the agent's own env file for everything else.
-    filter_env: true,
+    // The array form, not `true`: PM2 6.0.14 (lib/Common.js prepareAppConf) filters
+    // only when `filter_env.length > 0`, which `true` never passes, so `true` kept
+    // the whole shell. An array drops every variable whose name contains one of its
+    // strings, and every name contains "".
+    filter_env: [""],
     env: {
       AGENT_TYPE: agentType,
       SCOPED_MCP_HTTP_PORT: String(httpPort),

@@ -244,3 +244,84 @@ async def test_malformed_rule_data_is_refused_before_any_request(
         with pytest.raises(exc):
             await _module(agent_ctx, ["prom-agent"]).create_alert_rule("x", {"data": data})
     assert not route.called and not folders.called
+
+
+# ── case variants of the keys the gate reads (audit F-01) ─────────────────────
+#
+# Grafana decodes the rule with Go's encoding/json: keys match struct fields
+# case-insensitively and the last one wins, so a variant beside an allowed exact
+# key would be the uid Grafana evaluates.
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "query",
+    [
+        {"refId": "A", "DatasourceUID": "pg-prod", "model": {}},
+        {"refId": "A", "DATASOURCEUID": "pg-prod", "model": {}},
+        {"refId": "A", "datasourceUid": "prom-1", "DatasourceUID": "pg-prod"},
+        {"refId": "A", "datasourceUid": "prom-1", "datasourceuid": "pg-prod"},
+        {"refId": "A", "datasourceUid": "prom-1", "Model": {"datasource": {"uid": "pg-prod"}}},
+        {"refId": "A", "datasourceUid": "prom-1", "model": {"Datasource": {"uid": "pg-prod"}}},
+        {"refId": "A", "datasourceUid": "prom-1", "model": {"datasource": {"UID": "pg-prod"}}},
+        {
+            "refId": "A",
+            "model": {"datasource": {"uid": "prom-1"}},
+            "DatasourceUid": "pg-prod",
+        },
+    ],
+)
+async def test_a_case_variant_key_is_refused_before_any_request(
+    agent_ctx: AgentContext, query: dict[str, Any]
+) -> None:
+    with respx.mock(assert_all_called=False) as r:
+        _folders(("mine-uid", AGENT_FOLDER), r=r)
+        lookup = r.get(url__regex=rf"{BASE}/api/datasources/uid/.*").mock(
+            return_value=Response(200, json={"name": "prom-agent"})
+        )
+        route = _rule_route(r)
+        with pytest.raises(ScopeViolation, match="only '"):
+            await _module(agent_ctx, ["prom-agent"]).create_alert_rule("x", {"data": [query]})
+    assert not route.called and not lookup.called
+
+
+# ── the datasource lookup fails closed (audit F-09a) ──────────────────────────
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "response",
+    [
+        Response(500, text="boom"),
+        Response(404, json={"message": "not found"}),
+        Response(200, json=["prom-agent"]),  # not an object
+        Response(200, text="not json"),
+        Response(200, json={"uid": "prom-1"}),  # no name
+    ],
+)
+async def test_a_failed_datasource_lookup_refuses_the_rule(
+    agent_ctx: AgentContext, response: Response
+) -> None:
+    with respx.mock(assert_all_called=False) as r:
+        _folders(("mine-uid", AGENT_FOLDER), r=r)
+        r.get(f"{BASE}/api/datasources/uid/prom-1").mock(return_value=response)
+        route = _rule_route(r)
+        with pytest.raises(Exception):  # any refusal, as long as nothing is posted
+            await _module(agent_ctx, ["prom-agent"]).create_alert_rule(
+                "x", {"data": [_query("prom-1")]}
+            )
+    assert not route.called
+
+
+# ── a folder whose title only starts with the agent's (audit F-09b) ───────────
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_ensure_folder_skips_a_sibling_whose_title_extends_the_agents(
+    agent_ctx: AgentContext,
+) -> None:
+    _folders(("sibling-uid", AGENT_FOLDER + "0"), ("mine-uid", AGENT_FOLDER))
+    mod = _module(agent_ctx)
+    async with httpx.AsyncClient() as client:
+        assert await mod._ensure_folder(client) == "mine-uid"

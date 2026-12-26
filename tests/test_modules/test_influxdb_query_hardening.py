@@ -149,3 +149,36 @@ def test_csv_blank_line_without_annotations_starts_a_new_table() -> None:
         {"result": "", "table": "0", "_value": "1"},
         {"result": "", "table": "1", "host": "web1"},
     ]
+
+
+# ── audit F-02: only Flux's own error table is an error ───────────────────────
+
+
+def test_csv_data_table_with_error_and_reference_columns_is_data() -> None:
+    text = ",result,table,error,reference,_value\r\n,_result,0,disk,r1,3\r\n"
+    assert _parse_flux_csv(text) == [
+        {"result": "_result", "table": "0", "error": "disk", "reference": "r1", "_value": "3"}
+    ]
+
+
+# ── audit F-03: rows break only at CR/LF ──────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "sep", ["\u2028", "\u2029", "\u0085", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e"]
+)
+def test_csv_unicode_line_separator_in_an_unquoted_value_stays_in_its_row(sep: str) -> None:
+    text = f",result,table,host\r\n,,0,a{sep},real,x\r\n"
+    rows = _parse_flux_csv(text)
+    assert len(rows) == 1
+    assert rows[0]["host"] == f"a{sep}"
+
+
+# ── audit F-09c: the error text is capped ─────────────────────────────────────
+
+
+def test_csv_in_band_error_text_is_capped_at_500_chars() -> None:
+    text = ",error,reference\r\n," + "e" * 2000 + ",\r\n"
+    with pytest.raises(FluxQueryError) as info:
+        _parse_flux_csv(text)
+    assert str(info.value) == "InfluxDB query failed: " + "e" * 500

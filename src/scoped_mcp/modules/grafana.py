@@ -58,12 +58,29 @@ def _validate_uid(uid: str) -> str:
 _EXPRESSION_DATASOURCE_UIDS = frozenset({"__expr__", "-100"})
 
 
+def _refuse_case_variants(obj: dict[str, Any], fields: tuple[str, ...], where: str) -> None:
+    """Refuse a key that matches one of ``fields`` only when case is ignored.
+
+    Grafana decodes the rule with Go's encoding/json, which matches object keys to
+    struct fields case-insensitively (the last matching key wins). A ``DatasourceUID``
+    beside an allowed ``datasourceUid`` would be the uid Grafana uses while the
+    allowlist read the exact key, so every case variant of a field the gate reads is
+    refused outright.
+    """
+    folded = {f.casefold(): f for f in fields}
+    for key in obj:
+        field = folded.get(key.casefold()) if isinstance(key, str) else None
+        if field is not None and key != field:
+            raise ScopeViolation(f"alert rule {where} has key {key!r}; only {field!r} is accepted")
+
+
 def _rule_datasource_uids(data: Any) -> list[str]:
     """Every datasource uid an alert rule's ``data`` names, in order, duplicates kept.
 
     Grafana reads ``datasourceUid`` on each query, and some versions also honour
     ``model.datasource.uid``; both are collected so neither can name a datasource the
-    other hides. A query naming neither is refused rather than guessed at.
+    other hides. A query naming neither is refused rather than guessed at, and so is a
+    case variant of any key on that path (see ``_refuse_case_variants``).
     """
     if not isinstance(data, list):
         raise ValueError("alert rule condition 'data' must be a list of query dicts")
@@ -71,6 +88,12 @@ def _rule_datasource_uids(data: Any) -> list[str]:
     for i, query in enumerate(data):
         if not isinstance(query, dict):
             raise ValueError(f"alert rule data[{i}] must be a dict")
+        _refuse_case_variants(query, ("datasourceUid", "model"), f"data[{i}]")
+        model = query.get("model")
+        if isinstance(model, dict):
+            _refuse_case_variants(model, ("datasource",), f"data[{i}].model")
+            if isinstance(model.get("datasource"), dict):
+                _refuse_case_variants(model["datasource"], ("uid",), f"data[{i}].model.datasource")
         named: list[Any] = []
         if "datasourceUid" in query:
             named.append(query["datasourceUid"])
@@ -366,6 +389,8 @@ class GrafanaModule(ToolModule):
                     "'allowed_datasources' to be configured; only expressions are allowed"
                 )
             if uid not in resolved:
+                # Fails closed: an error status raises, a body that isn't a JSON
+                # object raises, and a missing name ("") is in no allowlist.
                 _validate_uid(uid)
                 resp = await client.get(
                     f"{self._base_url}/api/datasources/uid/{quote(uid, safe='')}",

@@ -10,6 +10,7 @@ resolution (env, secrets file, Vault bundle) into a real module instance.
 from __future__ import annotations
 
 import os
+import secrets
 import socket
 from typing import Any
 
@@ -25,7 +26,8 @@ from scoped_mcp.manifest import Manifest
 from scoped_mcp.modules.http_proxy import HttpProxyModule
 from scoped_mcp.registry import _resolve_module_credentials, build_server
 
-_TOKEN = "hp-Zt5Kq2Wv9Lr3Xn8M"  # gitleaks:allow
+# Built at run time, so the file holds no token-shaped literal to suppress (audit F-08).
+_TOKEN = "hp-" + secrets.token_hex(10)
 _CONFIG: dict[str, Any] = {
     "allowed_services": [
         {"name": "api", "base_url": "https://api.example.com", "credential_key": "API_TOKEN"},
@@ -198,3 +200,22 @@ async def test_build_server_resolves_http_proxy_credential_and_redacts_it(
     data = await _status(server)
     assert data["modules"]["http_proxy"]["status"] != "failed_init"
     assert _redact_string(_TOKEN) == "<redacted-value:credential:API_TOKEN>"
+
+
+# ── CR-09: a credential never goes out over plain http ────────────────────────
+
+
+@pytest.mark.parametrize("base_url", ["http://api.example.com", "HTTP://api.example.com"])
+def test_a_credential_key_on_a_plain_http_service_is_refused(
+    agent_ctx: AgentContext, base_url: str
+) -> None:
+    config = {
+        "allowed_services": [{"name": "api", "base_url": base_url, "credential_key": "API_TOKEN"}]
+    }
+    with pytest.raises(ValueError, match="must be https"):
+        HttpProxyModule(agent_ctx=agent_ctx, credentials={"API_TOKEN": _TOKEN}, config=config)
+
+
+def test_a_plain_http_service_without_a_credential_still_loads(agent_ctx: AgentContext) -> None:
+    config = {"allowed_services": [{"name": "anon", "base_url": "http://anon.example.com"}]}
+    HttpProxyModule(agent_ctx=agent_ctx, credentials={}, config=config)
