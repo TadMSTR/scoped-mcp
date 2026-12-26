@@ -26,6 +26,8 @@ class DiscordWebhookModule(ToolModule):
     async def send(self, content: str) -> bool:
         """Send a message to the configured Discord channel via webhook.
 
+        Mentions (@everyone, @here, roles, users) are shown as text and notify no one.
+
         Args:
             content: Message content (up to 2000 characters per Discord limits).
 
@@ -38,7 +40,11 @@ class DiscordWebhookModule(ToolModule):
         webhook_url = self.credentials["DISCORD_WEBHOOK_URL"]
 
         async with httpx.AsyncClient(timeout=10.0) as client:
-            response = await client.post(webhook_url, json={"content": content})
+            # parse: [] — Discord shows @everyone, @here, role and user mentions as
+            # text and notifies nobody, so agent text cannot ping the whole channel.
+            response = await client.post(
+                webhook_url, json={"content": content, "allowed_mentions": {"parse": []}}
+            )
             response.raise_for_status()
 
         return True

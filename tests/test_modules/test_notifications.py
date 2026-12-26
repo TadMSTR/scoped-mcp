@@ -28,23 +28,33 @@ def ntfy_module(agent_ctx: AgentContext) -> NtfyModule:
     )
 
 
+def _sent_json(route) -> dict:
+    import json
+
+    return json.loads(route.calls[0].request.content)
+
+
 @pytest.mark.asyncio
 @respx.mock
 async def test_ntfy_send_success(ntfy_module: NtfyModule) -> None:
-    respx.post("http://ntfy.test/test-topic").mock(return_value=Response(200))
+    route = respx.post("http://ntfy.test/").mock(return_value=Response(200))
     result = await ntfy_module.send(title="Hello", message="World")
     assert result is True
+    assert _sent_json(route) == {
+        "topic": "test-topic",
+        "title": "Hello",
+        "message": "World",
+        "priority": 3,
+    }
 
 
 @pytest.mark.asyncio
 @respx.mock
 async def test_ntfy_priority_capped(ntfy_module: NtfyModule) -> None:
-    """Priority 'urgent' should be capped to 'high' per config."""
-    route = respx.post("http://ntfy.test/test-topic").mock(return_value=Response(200))
+    """Priority 'urgent' should be capped to 'high' (4) per config."""
+    route = respx.post("http://ntfy.test/").mock(return_value=Response(200))
     await ntfy_module.send(title="Alert", message="msg", priority="urgent")
-    assert route.called
-    sent_priority = route.calls[0].request.headers.get("Priority")
-    assert sent_priority == "high"
+    assert _sent_json(route)["priority"] == 4
 
 
 @pytest.mark.asyncio
@@ -56,9 +66,36 @@ async def test_ntfy_topic_uses_agent_id(agent_ctx: AgentContext) -> None:
         credentials={"NTFY_URL": "http://ntfy.test"},
         config={"topic": "agents-{agent_id}"},
     )
-    route = respx.post("http://ntfy.test/agents-test-agent-1").mock(return_value=Response(200))
+    route = respx.post("http://ntfy.test/").mock(return_value=Response(200))
     await mod.send(title="t", message="m")
-    assert route.called
+    assert _sent_json(route)["topic"] == "agents-test-agent-1"
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_ntfy_sends_non_ascii_title_and_tags_as_utf8(ntfy_module: NtfyModule) -> None:
+    """A non-ASCII title or tag used to raise UnicodeEncodeError as a header value."""
+    route = respx.post("http://ntfy.test/").mock(return_value=Response(200))
+    await ntfy_module.send(
+        title="Backup done \u2014 3 \u2705", message="h\u00e9llo", tags="warning, \u2705"
+    )
+    body = route.calls[0].request.content.decode("utf-8")
+    sent = _sent_json(route)
+    assert sent["title"] == "Backup done \u2014 3 \u2705"
+    assert sent["message"] == "h\u00e9llo"
+    assert sent["tags"] == ["warning", "\u2705"]
+    assert route.calls[0].request.headers.get("Title") is None
+    assert "Backup done" in body
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_ntfy_title_and_tags_stay_single_line_and_capped(ntfy_module: NtfyModule) -> None:
+    route = respx.post("http://ntfy.test/").mock(return_value=Response(200))
+    await ntfy_module.send(title="a\r\nb" + "x" * 300, message="m", tags="t1\n,t2")
+    sent = _sent_json(route)
+    assert sent["title"].startswith("a b") and len(sent["title"]) == 250
+    assert sent["tags"] == ["t1", "t2"]
 
 
 def test_ntfy_invalid_max_priority(agent_ctx: AgentContext) -> None:
@@ -89,7 +126,7 @@ async def test_ntfy_attaches_bearer_when_token_present(agent_ctx: AgentContext) 
         credentials={"NTFY_URL": "http://ntfy.test", "NTFY_TOKEN": "tk-ntfy-example"},
         config={"topic": "t"},
     )
-    route = respx.post("http://ntfy.test/t").mock(return_value=Response(200))
+    route = respx.post("http://ntfy.test/").mock(return_value=Response(200))
     await mod.send(title="x", message="y")
     auth = route.calls[0].request.headers.get("Authorization")
     assert auth == "Bearer tk-ntfy-example"
@@ -99,7 +136,7 @@ async def test_ntfy_attaches_bearer_when_token_present(agent_ctx: AgentContext) 
 @respx.mock
 async def test_ntfy_no_auth_header_when_token_absent(ntfy_module: NtfyModule) -> None:
     """Without NTFY_TOKEN in credentials, no Authorization header is sent."""
-    route = respx.post("http://ntfy.test/test-topic").mock(return_value=Response(200))
+    route = respx.post("http://ntfy.test/").mock(return_value=Response(200))
     await ntfy_module.send(title="x", message="y")
     assert route.calls[0].request.headers.get("Authorization") is None
 
@@ -122,6 +159,36 @@ async def test_slack_send_success(slack_module: SlackWebhookModule) -> None:
     respx.post("http://hooks.test/slack").mock(return_value=Response(200))
     result = await slack_module.send(text="hello from agent")
     assert result is True
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_slack_escapes_mentions_and_links(slack_module: SlackWebhookModule) -> None:
+    """Every Slack control sequence is formed from <...>; escaped, none can be."""
+    import json
+
+    route = respx.post("http://hooks.test/slack").mock(return_value=Response(200))
+    await slack_module.send(
+        text="<!channel> <!here> <!everyone> <@U123> <!subteam^S1> "
+        "<https://attacker.example|https://sso.corp> a & b *bold*"
+    )
+    sent = json.loads(route.calls[0].request.content)["text"]
+    assert sent == (
+        "&lt;!channel&gt; &lt;!here&gt; &lt;!everyone&gt; &lt;@U123&gt; &lt;!subteam^S1&gt; "
+        "&lt;https://attacker.example|https://sso.corp&gt; a &amp; b *bold*"
+    )
+    assert "<" not in sent and ">" not in sent
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_slack_escapes_ampersand_first(slack_module: SlackWebhookModule) -> None:
+    """A pre-escaped entity is shown literally, not decoded into a live '<'."""
+    import json
+
+    route = respx.post("http://hooks.test/slack").mock(return_value=Response(200))
+    await slack_module.send(text="&lt;!channel&gt;")
+    assert json.loads(route.calls[0].request.content)["text"] == "&amp;lt;!channel&amp;gt;"
 
 
 def test_slack_credential_not_in_config(slack_module: SlackWebhookModule) -> None:
@@ -159,6 +226,18 @@ async def test_discord_truncates_long_content(discord_module: DiscordWebhookModu
 
     sent_body = json.loads(respx.calls[0].request.content)
     assert len(sent_body["content"]) == 2000
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_discord_disables_all_mentions(discord_module: DiscordWebhookModule) -> None:
+    import json
+
+    route = respx.post("http://hooks.test/discord").mock(return_value=Response(200))
+    await discord_module.send(content="@everyone @here <@&123> <@456>")
+    sent = json.loads(route.calls[0].request.content)
+    assert sent["allowed_mentions"] == {"parse": []}
+    assert sent["content"] == "@everyone @here <@&123> <@456>"
 
 
 def test_discord_credential_not_in_config(discord_module: DiscordWebhookModule) -> None:

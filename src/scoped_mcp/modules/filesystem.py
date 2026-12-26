@@ -6,18 +6,36 @@ escapes are blocked by PrefixScope.enforce() before any I/O.
 
 Config:
     base_path (str): required — root directory under which agent subdirs live.
+    max_file_bytes (int): optional — largest file, in bytes on disk, that
+        read_file returns or write_file writes. Default 10 MiB. Written content
+        is counted UTF-8 encoded. There is no file-count or total-size quota.
+
+read_file and write_file act on regular files only: a FIFO, socket or device
+node under the agent root is refused without being read or written.
 
 Required credentials: none.
 """
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import os
+import stat
 from pathlib import Path
 from typing import ClassVar
 
 from ..scoping import PrefixScope
 from ._base import ToolModule, tool
+
+DEFAULT_MAX_FILE_BYTES = 10 * 1024 * 1024
+
+
+def _max_file_bytes(config: dict) -> int:
+    value = config.get("max_file_bytes", DEFAULT_MAX_FILE_BYTES)
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError("filesystem 'max_file_bytes' must be a positive integer")
+    return value
 
 
 class FilesystemModule(ToolModule):
@@ -31,6 +49,7 @@ class FilesystemModule(ToolModule):
         if not base_path:
             raise ValueError("filesystem module requires 'base_path' in config")
         self._scope = PrefixScope(str(base_path))
+        self._max_bytes = _max_file_bytes(config)
         # Ensure agent directory exists
         agent_root = Path(self._scope.apply("", agent_ctx))
         agent_root.mkdir(parents=True, exist_ok=True)
@@ -59,6 +78,32 @@ class FilesystemModule(ToolModule):
             return Path(resolved)
         return self._scope.resolve_checked(parent, self.agent_ctx) / name
 
+    @staticmethod
+    def _open(absolute: str, flags: int, path: str) -> int:
+        """os.open, with the two ways a non-regular entry fails reported as such.
+
+        ELOOP: O_NOFOLLOW met a symlink. ENXIO: O_NONBLOCK write-open of a FIFO with no
+        reader. Both name the server-side path in their text, so neither is re-raised.
+        """
+        try:
+            return os.open(absolute, flags, 0o666)
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENXIO):
+                raise ValueError(f"Not a regular file: {path}") from None
+            raise
+
+    @staticmethod
+    def _require_regular(mode: int, path: str) -> None:
+        if not stat.S_ISREG(mode):
+            raise ValueError(f"Not a regular file: {path}")
+
+    def _require_within_cap(self, size: int, path: str) -> None:
+        if size > self._max_bytes:
+            raise ValueError(
+                f"File {path} is {size} bytes, over this module's max_file_bytes "
+                f"({self._max_bytes})"
+            )
+
     @tool(mode="read")
     async def read_file(self, path: str) -> str:
         """Read the contents of a file within the agent's scoped directory.
@@ -71,11 +116,23 @@ class FilesystemModule(ToolModule):
         """
         absolute = self._resolve(path)
         try:
-            return Path(absolute).read_text(encoding="utf-8")
+            mode = os.lstat(absolute).st_mode
         except FileNotFoundError:
             raise FileNotFoundError(f"File not found: {path}") from None
-        except IsADirectoryError:
-            raise IsADirectoryError(f"Path is a directory, not a file: {path}") from None
+        if stat.S_ISDIR(mode):
+            raise IsADirectoryError(f"Path is a directory, not a file: {path}")
+        self._require_regular(mode, path)
+        # O_NONBLOCK: a FIFO swapped in after the lstat opens at once instead of
+        # blocking, and the fstat below refuses it. O_NOFOLLOW: so does a symlink.
+        fd = self._open(absolute, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, path)
+        with os.fdopen(fd, "rb") as fh:
+            st = os.fstat(fh.fileno())
+            self._require_regular(st.st_mode, path)
+            self._require_within_cap(st.st_size, path)
+            # Read one byte past the cap: a file that grew since the fstat is refused too.
+            data = fh.read(self._max_bytes + 1)
+        self._require_within_cap(len(data), path)
+        return data.decode("utf-8")
 
     @tool(mode="read")
     async def list_dir(self, path: str = "") -> list[str]:
@@ -108,10 +165,18 @@ class FilesystemModule(ToolModule):
         Returns:
             True on success.
         """
+        data = content.encode("utf-8")
+        self._require_within_cap(len(data), path)
         absolute = self._resolve(path)
         target = Path(absolute)
+        with contextlib.suppress(FileNotFoundError):
+            self._require_regular(os.lstat(absolute).st_mode, path)
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content, encoding="utf-8")
+        fd = self._open(absolute, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, path)
+        with os.fdopen(fd, "wb") as fh:
+            self._require_regular(os.fstat(fh.fileno()).st_mode, path)
+            fh.truncate(0)
+            fh.write(data)
         return True
 
     @tool(mode="write")

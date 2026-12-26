@@ -70,21 +70,26 @@ class NtfyModule(ToolModule):
         token = self.credentials.get("NTFY_TOKEN", "")
         capped = self._cap_priority(priority)
 
-        # Strip control chars defense-in-depth — httpx/h11 also reject CRLF in headers.
+        # Title and tags stay single-line and capped, as they were when sent as headers.
         safe_title = title.replace("\r", "").replace("\n", " ")[:250]
         safe_tags = tags.replace("\r", "").replace("\n", " ")[:250] if tags else ""
 
-        headers = {
-            "Title": safe_title,
-            "Priority": capped,
+        # Published as JSON to the server root (ntfy "Publish as JSON"), not as headers:
+        # httpx encodes header values as ASCII, so a title like "Backup done — 3 errors"
+        # failed before any request was sent. The JSON body carries UTF-8 as is.
+        payload: dict[str, object] = {
+            "topic": self._topic,
+            "title": safe_title,
+            "message": message,
+            "priority": _PRIORITY_LEVELS.index(capped) + 1,
         }
-        if safe_tags:
-            headers["Tags"] = safe_tags
-        if token:
-            headers["Authorization"] = f"Bearer {token}"
+        tag_list = [t.strip() for t in safe_tags.split(",") if t.strip()]
+        if tag_list:
+            payload["tags"] = tag_list
+        headers = {"Authorization": f"Bearer {token}"} if token else {}
 
         async with httpx.AsyncClient(timeout=10.0) as client:
-            response = await client.post(f"{url}/{self._topic}", content=message, headers=headers)
+            response = await client.post(f"{url}/", json=payload, headers=headers)
             response.raise_for_status()
 
         return True

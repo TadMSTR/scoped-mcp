@@ -69,13 +69,22 @@ _CASES = [
     ),
     pytest.param(_slack, SLACK_URL, {"text": ""}, 400, [SLACK_URL, "hooks.test"], id="slack-400"),
     pytest.param(_slack, SLACK_URL, {"text": "hi"}, 404, [SLACK_URL, "hooks.test"], id="slack-404"),
+    # ntfy publishes as JSON to the server root; the topic is in the body, never the URL.
     pytest.param(
         _ntfy,
-        f"{NTFY_URL}/{NTFY_TOPIC}",
+        f"{NTFY_URL}/",
         {"title": "t", "message": "m"},
         403,
         [NTFY_TOPIC, "ntfy.test"],
         id="ntfy-403",
+    ),
+    pytest.param(
+        _ntfy,
+        f"{NTFY_URL}/",
+        {"title": "t", "message": "m"},
+        502,
+        [NTFY_TOPIC, "ntfy.test"],
+        id="ntfy-502",
     ),
 ]
 
