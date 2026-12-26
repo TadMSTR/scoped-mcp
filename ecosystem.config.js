@@ -88,9 +88,21 @@ function buildApp(agentType, httpPort) {
     // Matches current running state. Log paths are left to PM2's default
     // (~/.pm2/logs/<name>-{out,error}.log), which is already where these write.
     merge_logs: true,
+    // ONLY THE env BLOCK BELOW REACHES THE BROKER. Without filter_env, PM2 merges
+    // the environment of whoever ran `pm2 start` into every app, so a Vault token,
+    // another agent's credential or a run id in that shell reached all brokers and
+    // their stdio children, a manifest ${VAR} missing from the agent's env file
+    // resolved from it silently, and `pm2 save` froze it into the dump. The launcher
+    // sources the agent's own env file for everything else.
+    filter_env: true,
     env: {
       AGENT_TYPE: agentType,
       SCOPED_MCP_HTTP_PORT: String(httpPort),
+      // Filtered out with everything else, so set here. stdio upstream children
+      // inherit these two from the broker (the MCP SDK passes HOME and PATH on when
+      // the parent has them), and a wrapper script there may rely on either.
+      HOME: "/home/ted",
+      PATH: "/usr/local/bin:/usr/bin:/bin",
     },
   };
 }
