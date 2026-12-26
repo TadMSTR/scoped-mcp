@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.27.0] — unreleased
+## [1.27.0] — 2026-12-26
 
 Wider audit redaction for credential names and free-text credential shapes, validation of
 `mcp_proxy` header names and values, tool descriptions restored under middleware, and
@@ -21,8 +21,9 @@ tests that pin wiring a code review found unpinned. From a code review of 1.25.0
   `_API_KEYS`. They hide text, bytes, mappings and lists. A number or null under such a
   name is kept, since it is a count (`max_tokens`); a number under a singular secret name
   is still hidden. The HITL approver now shows a bool under such a name, as the audit
-  record already did, and hides every member of a list the name hides
-  except a bool, which it shows as it does elsewhere.
+  record already did, and hides every member of a list the name hides, with the same two
+  exceptions as elsewhere: a bool, and a short plain value under `role`, `type`, `scheme`,
+  `mode`, `user` or `username` in a mapping inside it.
 - **More credential shapes are redacted inside free text** (a command line, an exception
   message, a header dump): fine-grained GitHub tokens (`github_pat_…`), Anthropic API keys
   (`sk-ant-…`), and the credential after `Authorization:` or `Proxy-Authorization:` whatever
