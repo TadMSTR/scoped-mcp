@@ -821,6 +821,15 @@ def test_r3_each_known_scheme_alone_is_unchanged(scheme: str) -> None:
     assert _redact_string(f"Authorization: {scheme}") == f"Authorization: {scheme}"
 
 
+# A scheme-less credential that starts with a scheme word, nothing between them, is not
+# a scheme: the guard after the scheme in the second branch decides it (audit R2-02).
+# Without that guard the whole run was left in clear.
+@pytest.mark.parametrize("scheme", _KNOWN_SCHEMES)
+def test_r3_a_credential_glued_to_a_scheme_word_is_redacted(scheme: str) -> None:
+    out = _redact_string(f"Authorization: {scheme}{_SCHEMELESS}")
+    assert out == "Authorization: <redacted-authorization>"
+
+
 def test_r3_a_tab_after_the_scheme_keeps_it() -> None:
     out = _redact_string(f"Authorization: Basic\t{_SCHEMELESS}")
     assert out == "Authorization: Basic\t<redacted-authorization>"
