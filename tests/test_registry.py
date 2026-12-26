@@ -1443,3 +1443,63 @@ def test_build_server_redacts_the_fetched_vault_bundle(monkeypatch: pytest.Monke
         assert _redact_string("vb-H4tKw8Np2Rz6Qm") == "<redacted-value:vault:some_module_token>"
     finally:
         configure_value_redaction(environ={})
+
+
+def test_build_server_registers_the_signing_hook_from_the_vault_bundle() -> None:
+    """Wiring: build_server's Vault branch hands the bundle to the signing-hook setup.
+
+    The helper has its own tests above; this pins that build_server calls it, so a
+    broker whose Vault bundle carries signing keys signs its agent-bus events.
+    """
+    import base64
+    from unittest.mock import patch
+
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    from scoped_mcp import credentials_vault
+    from scoped_mcp.audit import configure_value_redaction
+    from scoped_mcp.hooks import _registry, clear_hooks
+
+    key = Ed25519PrivateKey.generate()
+    bundle = {
+        "signing_private_key": base64.b64encode(key.private_bytes_raw()).decode(),
+        "signing_public_key": base64.b64encode(key.public_key().public_bytes_raw()).decode(),
+    }
+
+    class _Src:
+        def __init__(self, **kw: object) -> None:
+            pass
+
+        def fetch(self) -> dict[str, str]:
+            return dict(bundle)
+
+    manifest = Manifest.model_validate(
+        {
+            "agent_type": "test-agent",
+            "credentials": {
+                "source": "vault",
+                "vault": {
+                    "addr": "http://127.0.0.1:8200",
+                    "role_id_env": "R",
+                    "secret_id_env": "S",
+                    "path": "secret/x",
+                },
+            },
+            "modules": {"my-mod": {"type": "mock", "config": {}}},
+        }
+    )
+    ctx = AgentContext(agent_id="test-agent", agent_type="test-agent")
+    clear_hooks()
+    try:
+        with (
+            patch.object(credentials_vault, "VaultCredentialSource", _Src),
+            patch(
+                "scoped_mcp.registry._discover_module_classes",
+                return_value=({"mock": _mock_module_cls()}, {}),
+            ),
+        ):
+            build_server(ctx, manifest)
+        assert len(_registry.get(("agent-bus", "log_event"), [])) == 1
+    finally:
+        clear_hooks()
+        configure_value_redaction(environ={})

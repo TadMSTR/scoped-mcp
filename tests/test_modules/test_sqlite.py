@@ -227,3 +227,14 @@ def test_db_dir_created_with_restrictive_mode(tmp_path, agent_ctx: AgentContext)
     SqliteModule(agent_ctx=agent_ctx, credentials={}, config={"db_dir": str(db_dir)})
     assert db_dir.exists()
     assert (db_dir.stat().st_mode & 0o777) == 0o700
+
+
+@pytest.mark.asyncio
+async def test_vacuum_into_is_refused_and_writes_no_file(tmp_path, agent_ctx: AgentContext) -> None:
+    """VACUUM INTO copies the whole database to any path: sqlglot reads it as a Command."""
+    mod = SqliteModule(agent_ctx=agent_ctx, credentials={}, config={"db_dir": str(tmp_path / "db")})
+    await mod.create_table("t", {"x": "INTEGER"})
+    target = tmp_path / "copy.db"
+    with pytest.raises(ScopeViolation, match="not allowed"):
+        await mod.execute(f"VACUUM INTO '{target}'")
+    assert not target.exists()

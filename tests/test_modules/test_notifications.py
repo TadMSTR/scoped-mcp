@@ -333,3 +333,54 @@ def test_smtp_empty_allowed_recipients_raises(agent_ctx) -> None:
 def test_smtp_credential_not_in_config(smtp_module: SmtpModule) -> None:
     assert "SMTP_PASSWORD" not in smtp_module.config
     assert "SMTP_USER" not in smtp_module.config
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "lookalike",
+    [
+        "admin@test.attacker.example",  # an allowed address as a prefix
+        "evil-admin@test",  # as a suffix
+        "admin@test, attacker@evil.example",  # a second recipient appended
+        " admin@test",
+    ],
+)
+async def test_smtp_refuses_lookalike_recipients(
+    smtp_module: SmtpModule, monkeypatch: pytest.MonkeyPatch, lookalike: str
+) -> None:
+    from unittest.mock import AsyncMock
+
+    mock_send = AsyncMock()
+    monkeypatch.setattr("scoped_mcp.modules.smtp.aiosmtplib.send", mock_send)
+    with pytest.raises(ScopeViolation, match="allowed_recipients"):
+        await smtp_module.send(to=lookalike, subject="s", body="b")
+    mock_send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_smtp_recipient_match_is_case_sensitive_by_design(
+    smtp_module: SmtpModule, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Exact string match: a differently-cased address is not on the list."""
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setattr("scoped_mcp.modules.smtp.aiosmtplib.send", AsyncMock())
+    with pytest.raises(ScopeViolation):
+        await smtp_module.send(to="ADMIN@test", subject="s", body="b")
+
+
+@pytest.mark.asyncio
+async def test_smtp_message_is_addressed_to_exactly_the_validated_recipient(
+    smtp_module: SmtpModule, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import AsyncMock
+
+    mock_send = AsyncMock()
+    monkeypatch.setattr("scoped_mcp.modules.smtp.aiosmtplib.send", mock_send)
+    await smtp_module.send(to="ops@test", subject="s", body="b")
+    (msg,), kwargs = mock_send.call_args
+    assert msg["To"] == "ops@test"
+    assert msg.get_all("To") == ["ops@test"]
+    assert msg.get_all("Cc") is None and msg.get_all("Bcc") is None
+    # No explicit envelope list: aiosmtplib takes the recipients from these headers.
+    assert kwargs.get("recipients") in (None, ["ops@test"], "ops@test")
