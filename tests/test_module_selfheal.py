@@ -1124,3 +1124,66 @@ async def test_close_cancels_the_retry_task_itself() -> None:
     after = len(calls)
     await asyncio.sleep(0.1)
     assert len(calls) == after, "the retry callable ran after close()"
+
+
+def test_self_heal_rewrites_the_health_file_after_recovery(
+    agent_ctx: AgentContext, monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    """The lifespan hands the healer a callback that rewrites SCOPED_MCP_HEALTH_FILE.
+    Under stdio there is no /health route, so the file is the prober's only signal.
+    Mutation `on_health_change=_rewrite_health_file` -> `None` left it reading
+    healthy: false after recovery, with every /health-based test green."""
+    import json
+
+    from starlette.testclient import TestClient
+
+    _capture_alerts(monkeypatch)
+    _use_fast_backoff(monkeypatch)
+    health_path = tmp_path / "health.json"
+    monkeypatch.setenv("SCOPED_MCP_HEALTH_FILE", str(health_path))
+    state = {"attempts": 0}
+    # Recovery waits until the test has read the unhealthy snapshot: without this, a fast
+    # retry could rewrite the file first and fail the test on timing alone.
+    first_read = threading.Event()
+
+    class _LateStarter(ToolModule):
+        name = "late-starter"
+        scoping = None
+        required_credentials: ClassVar[list[str]] = []
+        optional_credentials: ClassVar[list[str]] = []
+        _manifest_key = ""
+
+        async def startup(self) -> None:
+            state["attempts"] += 1
+            if state["attempts"] == 1:
+                raise ConnectionError("upstream not ready")
+            while not first_read.is_set():
+                await asyncio.sleep(0.01)
+
+        @tool(mode="read")
+        async def ping(self) -> str:
+            return "pong"
+
+    manifest = _manifest("late", "late-starter", _free_port(), dependency_wait_timeout_seconds=0)
+    with patch(
+        "scoped_mcp.registry._discover_module_classes",
+        return_value=({"late-starter": _LateStarter}, {}),
+    ):
+        server = build_server(agent_ctx, manifest, transport="http")
+
+    with TestClient(server.http_app()) as client:
+        first = json.loads(health_path.read_text())
+        assert first["healthy"] is False, "the failed startup was not written: proves nothing"
+        first_read.set()
+        deadline = time.monotonic() + _RECOVERY_TIMEOUT
+        while time.monotonic() < deadline and client.get("/health").status_code != 200:
+            time.sleep(0.05)
+        assert client.get("/health").status_code == 200, "the module never recovered"
+        data: dict = {}
+        while time.monotonic() < deadline:
+            data = json.loads(health_path.read_text())
+            if data.get("healthy") is True:
+                break
+            time.sleep(0.05)
+    assert data.get("healthy") is True, f"health file not rewritten after recovery: {data}"
+    assert data["failed_count"] == 0

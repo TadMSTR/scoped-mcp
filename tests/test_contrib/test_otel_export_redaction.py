@@ -1,4 +1,4 @@
-"""Exported spans never carry raw error text (D6, #1677).
+"""Exported spans never carry raw error text (D6).
 
 Two leaks, both invisible to the MagicMock-span tests in test_otel.py:
 

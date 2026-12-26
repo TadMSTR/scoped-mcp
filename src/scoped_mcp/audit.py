@@ -169,20 +169,30 @@ _SENSITIVE_SUFFIXES = (
     "_PASSPHRASE",
     "_PASSWD",
     "_APIKEY",
+    "_CREDENTIAL",
     # Header families: Proxy-Authorization, X-Forwarded-Authorization, Set-Cookie,
-    # X-Session-Cookie. A `Basic <b64>` value matches no value pattern, so the name is
-    # the only guard (#1759).
+    # X-Session-Cookie, Proxy-Auth-Header. A `Basic <b64>` value or an opaque cookie
+    # matches no value pattern, so the name is the only guard.
     "_AUTHORIZATION",
+    "_AUTH_HEADER",
     "_COOKIE",
+    "_COOKIES",
 )
 # Suffixes that also match glued on, with no separator: PGPASSWORD, MYSQLPASSWD,
-# REDIS_REQUIREPASS. Bare PWD/PASS are left out: PWD is usually a working directory, and
-# *PASS ends "bypass". An exact "pass" key is in _SENSITIVE_KEYS instead.
-_GLUED_SENSITIVE_SUFFIXES = ("PASSWORD", "PASSWD", "REQUIREPASS")
+# REDIS_REQUIREPASS, REDIS_MASTERAUTH. Bare PWD/PASS are left out: PWD is usually a
+# working directory, and *PASS ends "bypass". An exact "pass" key is in _SENSITIVE_KEYS
+# instead.
+_GLUED_SENSITIVE_SUFFIXES = ("PASSWORD", "PASSWD", "REQUIREPASS", "MASTERAUTH")
+# Plural names for a collection of secrets: `secrets={"github": ...}`, `api_keys=[...]`.
+# Kept apart from the names above because they hide only a value that can hold a secret
+# (see _key_hides_value): `max_tokens` is a count, and a number under it stays readable.
+_COLLECTION_KEYS = frozenset({"secrets", "tokens", "passwords", "api_keys"})
+_COLLECTION_SUFFIXES = ("_SECRETS", "_TOKENS", "_PASSWORDS", "_API_KEYS")
 _SENSITIVE_KEYS = frozenset(
     {
         "authorization",
         "auth",
+        "auth_header",
         "cookie",
         "cookies",
         "credential",
@@ -239,6 +249,37 @@ _JWT_RE = re.compile(
 _BEARER_RE = re.compile(r"(?i)\bbearer\s++[A-Za-z0-9._~+/=-]{8,}+")
 _LONG_HEX_RE = re.compile(r"\b[A-Fa-f0-9]{32,}+\b")
 _GH_PAT_RE = re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}+\b")
+# Fine-grained GitHub PATs carry underscores, so there is no trailing \b. These prefixes, and
+# the Authorization pass below, have no leading boundary either: `\b` fails after an
+# underscore (`proxy_authorization`, `X_github_pat_...`) and after an ANSI colour code
+# (`\x1b[1m`), whose final byte is a letter. The prefixes are distinctive enough without one.
+_GH_FINE_PAT_RE = re.compile(r"github_pat_[A-Za-z0-9_]{20,}+")
+_ANTHROPIC_KEY_RE = re.compile(r"sk-ant-[A-Za-z0-9_-]{20,}+")
+# An Authorization (or Proxy-Authorization) header written into text: a curl command
+# line, a header dump in an exception. The key-name pass cannot see a header inside a
+# string. A word after the colon is taken for the scheme only when it is a known auth
+# scheme followed by a space or tab: any word-shaped token would do, and a scheme-less
+# credential with more text after it (`Authorization: <token> failed`, or CRLF and the next
+# header) would stay while the next word went (audit F-01). Without a known scheme the
+# first run goes, and so does a second run on the same line, which may be the credential
+# after a scheme this list doesn't know (`SSWS <token>`): over-redaction by a word at
+# worst. A scheme word with nothing after it (`Authorization: Basic`) is not taken for the
+# credential, nor is a shell or template variable reference (`$TOKEN`,
+# `${{ secrets.X }}`), which is most of what forge's audit logs hold here. A quote may be
+# backslash-escaped (a JSON header dump inside a string). `<` ends the credential, so a
+# value another pass already replaced (`<redacted-bearer>`) is not matched again. No `\b`
+# after `authorization`: what may follow it (a quote, a backslash, space, `:` or `=`) is
+# never a word character, so a boundary there could not fail.
+_AUTH_SCHEMES = (
+    r"(?:basic|bearer|token|digest|negotiate|ntlm|oauth|hoba|mutual|vapid|dpop"
+    r"|aws4-hmac-sha256|scram-sha-1|scram-sha-256)"
+)
+_AUTH_CREDENTIAL = r"(?!\$)[^\s\"'\\,;<]++"
+_AUTH_HEADER_LINE_RE = re.compile(
+    r"(?i)(?P<pre>authorization(?:\\?+[\"'])?+\s*+[:=]\s*+(?:\\?+[\"'])?+)"
+    rf"(?:(?P<scheme>{_AUTH_SCHEMES}[ \t]++){_AUTH_CREDENTIAL}"
+    rf"|(?!{_AUTH_SCHEMES}(?![^\s\"'\\,;<])){_AUTH_CREDENTIAL}(?:[ \t]++{_AUTH_CREDENTIAL})?+)"
+)
 # Vault service tokens (new hvs./hvb./hvr. format and legacy s./b./r. format).
 # Modern SSTs use base64url, which contains _ and -; \b cannot terminate before _, so
 # the modern arm has no trailing \b. The legacy arm covers all three legacy prefixes.
@@ -299,7 +340,11 @@ def _url_has_userinfo(value: str) -> bool:
 
 
 def _name_holds_secret(name: str) -> bool:
-    return _key_looks_sensitive(name) or name.upper().endswith(_VALUE_NAME_SUFFIXES)
+    return (
+        _key_looks_sensitive(name)
+        or _key_names_collection(name)
+        or name.upper().endswith(_VALUE_NAME_SUFFIXES)
+    )
 
 
 def _is_redactable_value(value: str) -> bool:
@@ -463,7 +508,10 @@ def _redact_string(s: str) -> str:
     s = _redact_url_userinfo(s)
     s = _JWT_RE.sub(r"\g<pre><redacted-jwt>", s)
     s = _BEARER_RE.sub("<redacted-bearer>", s)
+    s = _AUTH_HEADER_LINE_RE.sub(r"\g<pre>\g<scheme><redacted-authorization>", s)
     s = _GH_PAT_RE.sub("<redacted-gh-token>", s)
+    s = _GH_FINE_PAT_RE.sub("<redacted-gh-token>", s)
+    s = _ANTHROPIC_KEY_RE.sub("<redacted-anthropic-key>", s)
     s = _VAULT_TOKEN_RE.sub("<redacted-vault-token>", s)
     s = _LONG_HEX_RE.sub("<redacted-hex>", s)
     return s
@@ -498,11 +546,31 @@ def _key_looks_sensitive(key: str) -> bool:
     return plain.endswith(_SENSITIVE_SUFFIXES) or plain.endswith(_GLUED_SENSITIVE_SUFFIXES)
 
 
+def _key_names_collection(key: str) -> bool:
+    """True for a plural name that holds several secrets (``secrets``, ``apiKeys``,
+    ``GITHUB_TOKENS``), normalised as in ``_key_looks_sensitive``."""
+    normalised = _normalise_key(key)
+    return normalised.lower() in _COLLECTION_KEYS or normalised.endswith(_COLLECTION_SUFFIXES)
+
+
+def _key_hides_value(key: str, value: Any) -> bool:
+    """Whether ``value`` under ``key`` is kept out of the audit record and HITL displays.
+
+    A bool is never a secret, and hiding one hides security toggles ("skipAuth": true)
+    whose names end like a secret's. Under a plural collection name only text, bytes and
+    containers are hidden: a number or None there is a count (``max_tokens``), while a
+    number under a singular name (a PIN under ``secret``) is still hidden.
+    """
+    if not key or isinstance(value, bool):
+        return False
+    if _key_looks_sensitive(key):
+        return True
+    return _key_names_collection(key) and isinstance(value, str | bytes | dict | list | tuple)
+
+
 def _sanitize_value(value: Any, key: str = "") -> Any:
     """Redact or truncate a single argument value."""
-    # A bool is never a secret, and hiding one hides security toggles ("skipAuth": true)
-    # whose names end like a secret's.
-    if key and _key_looks_sensitive(key) and not isinstance(value, bool):
+    if _key_hides_value(key, value):
         return "<redacted>"
     if isinstance(value, bytes):
         return f"<binary {len(value)} bytes>"

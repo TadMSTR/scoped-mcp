@@ -300,6 +300,22 @@ def test_key_containing_a_substituted_value_is_not_shown(
     assert "sekritval" not in str(exc.value)
 
 
+def test_key_straddling_literal_text_and_a_substituted_value_is_not_shown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The duplicate key `prefix` is literal `pre` plus the first part of a substituted
+    # value. The value check misses it (the key neither contains nor is contained in the
+    # whole value), so only "key in source" holds it back: `prefix` is not in the source.
+    monkeypatch.setenv("PROBE_SPLIT", "fix: 1\nz")
+    path = _write(
+        tmp_path, "agent_type: research\nmodules: {}\npre${PROBE_SPLIT}: 2\npre${PROBE_SPLIT}: 3\n"
+    )
+    with pytest.raises(ManifestError) as exc:
+        load_manifest(path)
+    assert "<key not shown>" in str(exc.value)
+    assert "'prefix'" not in str(exc.value)
+
+
 @pytest.mark.parametrize("key", ["k" * 65, "two words", "a:b"])
 def test_key_that_is_not_a_plain_name_is_not_shown(tmp_path: Path, key: str) -> None:
     # In the source, and no ${VAR} in play: only the plain-name check holds it back.

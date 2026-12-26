@@ -1034,6 +1034,10 @@ def test_render_hides_each_scalar_in_a_list_under_a_secret_looking_key(key: str)
         # The plain-value check is a fullmatch: a `$`-anchored match would accept a
         # trailing newline. The rendered JSON escapes it, hence the literal backslash.
         ({"auth": {"role": "admin\n"}}, "admin\\n"),
+        # A list under a plural name is hidden, so its numbers are too, although a number
+        # directly under the plural name is a count and is shown (CodeRabbit, PR 170).
+        ({"secrets": [482913]}, "482913"),
+        ({"passwords": [[5829134]]}, "5829134"),
     ],
 )
 def test_render_hides_a_member_under_a_secret_looking_ancestor(

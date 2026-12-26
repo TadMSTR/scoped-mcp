@@ -285,3 +285,36 @@ def test_run_hitl_command_reject_writes_no_preapproval(tmp_path, monkeypatch, ca
     assert [k for k in fake.store if ":preapproved:" in k] == []
     assert pending_key not in fake.store
     assert f"scoped-mcp:developer:{deny_tombstone_key(approval_id)}" in fake.store
+
+
+# ── `hitl approve` through run_hitl_command, signing off ────────────────────
+# Only reject, the enforce refusal and list went through run_hitl_command. Mapping
+# approve to reject in the dispatch survived: the operator's approval would deny the call.
+
+
+def test_run_hitl_command_approve_writes_a_preapproval(tmp_path, monkeypatch, capsys):
+    import redis.asyncio as aioredis
+
+    from scoped_mcp.hitl_events import deny_tombstone_key
+
+    manifest = tmp_path / "m.yaml"
+    manifest.write_text(
+        "agent_type: build\nmodules:\n  filesystem:\n    mode: read\n"
+        "    config:\n      base_path: /tmp/x\n"
+        "state_backend:\n  type: dragonfly\n  url: 'redis://127.0.0.1:1/15'\n"
+        "hitl:\n  approval_required: ['*']\n"
+    )
+    approval_id = "developer.abcdef123456"
+    fake = _MemRedis()
+    pending_key = _key_for(approval_id)
+    fake.store[pending_key] = json.dumps(
+        {"tool": "gitea_pr_merge", "args_hash": "deadbeefcafe0001", "approval_id": approval_id}
+    )
+    monkeypatch.setattr(aioredis, "from_url", lambda *a, **k: fake)
+
+    ns = argparse.Namespace(manifest=str(manifest), hitl_command="approve", approval_id=approval_id)
+    assert run_hitl_command(ns) == 0
+    assert capsys.readouterr().out.strip() == f"approved: {approval_id}"
+    assert [k for k in fake.store if ":preapproved:" in k], "no pre-approval token was written"
+    assert pending_key not in fake.store
+    assert f"scoped-mcp:developer:{deny_tombstone_key(approval_id)}" not in fake.store

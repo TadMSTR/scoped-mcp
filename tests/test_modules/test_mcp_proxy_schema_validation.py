@@ -437,7 +437,8 @@ async def test_published_schema_widens_rather_than_narrows_unmappable(
 
     anyOf:[{type: string}, {$ref: ...}] cannot be expressed as a Python annotation.
     Publishing `{"type": "string"}` would forbid every value the $ref branch allows —
-    the same silent capability loss as #755. Publishing no constraint is safe because
+    the same silent capability loss as the int | str task_id case above. Publishing no
+    constraint is safe because
     _validate_arguments still checks the call against the full upstream schema.
     """
     module, _ = unmappable_branch_module

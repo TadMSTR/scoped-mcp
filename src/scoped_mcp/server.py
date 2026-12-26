@@ -104,11 +104,15 @@ def _build_middleware(
             from .contrib.otel import OtelMiddleware, install_tracer_provider
 
             # Every exported span's error text is screened (RedactingSpanExporter),
-            # including fastmcp's client spans for proxied calls (#1677).
+            # including fastmcp's client spans for proxied calls.
             install_tracer_provider()
             middleware.append(OtelMiddleware())
-        except ImportError:
-            pass
+        except ImportError as exc:
+            # Tracing stays optional, but the operator asked for it: say why it is off.
+            # The exception type only, as the credential-metrics sibling in registry does.
+            get_ops_logger().warning(
+                "otel_unavailable", reason="otel_extra_missing", error_type=type(exc).__name__
+            )
 
     return middleware
 

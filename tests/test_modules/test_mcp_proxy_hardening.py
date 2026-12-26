@@ -666,6 +666,26 @@ async def test_httpx_errors_keep_their_url_free_route() -> None:
     assert SECRET not in result.content[0].text
 
 
+async def test_httpx_status_error_keeps_the_url_free_route() -> None:
+    """A ConnectError is reconnectable, so it never needed the httpx clause: dropping
+    `_is_httpx_error` from the re-raise survived. An HTTPStatusError is not reconnectable,
+    and its text quotes the request URL, query string and all."""
+    import httpx
+
+    req = httpx.Request("POST", f"http://u.test/mcp?key={SECRET}")
+    resp = httpx.Response(401, request=req)
+    exc = httpx.HTTPStatusError(
+        f"Client error '401 Unauthorized' for url '{req.url}'", request=req, response=resp
+    )
+    assert SECRET in str(exc), "the error text carries no secret: the test proves nothing"
+    client = _client([_tool("leaky")], call_tool=AsyncMock(side_effect=exc))
+    mod = await asyncio.to_thread(_module, {"url": "http://u.test/mcp"}, [_tool("leaky")], client)
+    result = await _via_broker(mod, client)
+    assert result.is_error
+    assert "u.test" not in result.content[0].text
+    assert SECRET not in result.content[0].text
+
+
 def test_upstream_text_helper_is_used_for_is_error_results() -> None:
     """Regression guard: the isError route is unchanged by the D10 wrapper."""
     err = _Result(data=None, content=[TextContent(type="text", text="boom")], is_error=True)
@@ -883,3 +903,116 @@ def test_a_subschema_dialect_switch_is_followed() -> None:
         mod = _module({"url": "http://u.test/mcp"}, [_tool("t", schema)])
         assert mod.get_tool_methods(mode=None) == []
     assert hits == []
+
+
+# ── header names and values are checked before httpx/h11 sees them ────────────
+# Only the mapping shape was checked. A non-str value, a name with a space or colon, or a
+# value with CR/LF (a ${VAR} secret read from a file with its newline) passed validate and
+# init, then failed in h11 at discovery, whose error quotes the value into the
+# module_init_failed ops line. Every message here names the header, never its value.
+
+_HDR_SENTINEL = "hdr-sentinel-" + "5f0e3a9c71b2"
+
+
+@pytest.mark.parametrize(
+    ("headers", "named"),
+    [
+        ({"X-Count": 5}, "headers.X-Count"),
+        ({5: "v"}, "headers entry 1"),
+        ({"Bad Name": "v"}, "headers entry 1"),
+        ({"a:b": "v"}, "headers entry 1"),
+        ({"": "v"}, "headers entry 1"),
+        ({"Authorization": f"Bearer {_HDR_SENTINEL}\n"}, "headers.Authorization"),
+        ({"Authorization": f"Bearer {_HDR_SENTINEL}\r\nX-Injected: 1"}, "headers.Authorization"),
+        ({"Authorization": f"Bearer {_HDR_SENTINEL}\x00"}, "headers.Authorization"),
+        ({"Authorization": f"Bearer {_HDR_SENTINEL} "}, "headers.Authorization"),
+        ({"Authorization": f"Bearer {_HDR_SENTINEL}é"}, "headers.Authorization"),
+        ({"Accept": "json", "X-Second": f"{_HDR_SENTINEL}\n"}, "headers.X-Second"),
+    ],
+)
+def test_validator_refuses_bad_header_names_and_values(headers: dict, named: str) -> None:
+    config = {"url": "http://u.test/mcp", "headers": headers}
+    problems = validate_proxy_config(config)
+    assert any(p.startswith(named) for p in problems), problems
+    assert _HDR_SENTINEL not in "; ".join(problems)
+    with pytest.raises(ValueError) as exc:
+        _module(config, [])
+    assert named in str(exc.value)
+    assert _HDR_SENTINEL not in str(exc.value)
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {"Authorization": f"Bearer {_HDR_SENTINEL}"},
+        {"X-User-ID": "research", "CONTEXT7_API_KEY": _HDR_SENTINEL},
+        {"X-Empty": ""},
+        {"X-Spaced": "a b\tc"},
+    ],
+)
+def test_validator_accepts_well_formed_headers(headers: dict) -> None:
+    assert validate_proxy_config({"url": "http://u.test/mcp", "headers": headers}) == []
+
+
+@pytest.mark.parametrize(
+    ("env_value", "header_line"),
+    [
+        # A file-sourced secret keeps its newline; YAML folds it to a trailing space.
+        (_HDR_SENTINEL + "\n", '        Authorization: "Bearer ${P5_UPSTREAM_TOKEN}"\n'),
+        # A YAML escape puts a real CR LF in the middle of the value.
+        (_HDR_SENTINEL, '        X-Mid: "${P5_UPSTREAM_TOKEN}\\r\\nX-Injected: 1"\n'),
+    ],
+)
+def test_scoped_mcp_validate_refuses_a_header_value_h11_would_refuse(
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    env_value: str,
+    header_line: str,
+) -> None:
+    """load_manifest reports only the error class (its messages can hold expanded
+    secrets), so the refusal is checked by exit code against the clean manifest below."""
+    import argparse
+
+    from scoped_mcp.server import _run_validate
+
+    monkeypatch.setenv("P5_UPSTREAM_TOKEN", env_value)
+    path = tmp_path / "m.yml"
+    path.write_text(
+        "agent_type: test\n"
+        "modules:\n"
+        "  proxy:\n"
+        "    type: mcp_proxy\n"
+        "    config:\n"
+        "      url: http://u.test/mcp\n"
+        "      headers:\n" + header_line
+    )
+    with pytest.raises(SystemExit) as code:
+        _run_validate(argparse.Namespace(manifest=str(path)))
+    assert code.value.code == 1
+    out = capsys.readouterr()
+    assert "INVALID" in out.err
+    assert _HDR_SENTINEL not in out.err + out.out
+
+
+def test_scoped_mcp_validate_accepts_a_clean_header_secret(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import argparse
+
+    from scoped_mcp.server import _run_validate
+
+    monkeypatch.setenv("P5_UPSTREAM_TOKEN", _HDR_SENTINEL)
+    path = tmp_path / "m.yml"
+    path.write_text(
+        "agent_type: test\n"
+        "modules:\n"
+        "  proxy:\n"
+        "    type: mcp_proxy\n"
+        "    config:\n"
+        "      url: http://u.test/mcp\n"
+        "      headers:\n"
+        '        Authorization: "Bearer ${P5_UPSTREAM_TOKEN}"\n'
+    )
+    _run_validate(argparse.Namespace(manifest=str(path)))
+    assert "OK: manifest valid" in capsys.readouterr().err

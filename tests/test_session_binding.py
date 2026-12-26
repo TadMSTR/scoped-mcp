@@ -27,6 +27,8 @@ from scoped_mcp.identity import AgentContext
 RUN = "11111111-2222-4333-8444-555555555555"
 TASK = "deadbeef-0000-4111-8222-333333333333"
 OTHER_RUN = "99999999-8888-4777-8666-555555555555"
+# Letters in both halves, so a case flip changes the run id as well as the task id.
+CASE_RUN = "abcdef11-2222-4333-8444-5555555555ab"
 
 
 @pytest.fixture(autouse=True)
@@ -241,18 +243,34 @@ def test_a_miss_flood_reads_the_file_once_per_interval(records, monkeypatch):
 
 def test_an_upper_cased_header_binds_and_is_carried_lower_case(records, monkeypatch):
     """Closes bf8f44b6551f4007: a case flip is the same run, never a second row."""
-    write_record(records, "developer")
-    present(monkeypatch, RUN.upper(), TASK.upper())
-    assert session.read_run_identity() == (RUN, TASK)
-    assert session.call_identity("developer") == (RUN, TASK)
+    write_record(records, "developer", run_id=CASE_RUN)
+    present(monkeypatch, CASE_RUN.upper(), TASK.upper())
+    assert CASE_RUN.upper() != CASE_RUN
+    assert session.read_run_identity() == (CASE_RUN, TASK)
+    assert session.call_identity("developer") == (CASE_RUN, TASK)
 
 
 def test_an_upper_cased_record_binds(records):
     path = records / f"developer-{TASK[:8]}.json"
     path.write_text(
-        json.dumps({"agent": "developer", "run_id": RUN.upper(), "task_id": TASK.upper()})
+        json.dumps({"agent": "developer", "run_id": CASE_RUN.upper(), "task_id": TASK.upper()})
     )
-    assert session.bind_run_id("developer", RUN, TASK) is None
+    assert session.bind_run_id("developer", CASE_RUN, TASK) is None
+
+
+async def test_case_variants_of_one_run_write_one_lower_case_sessions_row(records, monkeypatch):
+    """bf8f44b6551f4007: the registry sees the canonical id only, so an upper-case copy is
+    the same row, never a second one with its own owner."""
+    write_record(records, "developer", run_id=CASE_RUN)
+    reg = use_registry(monkeypatch, _Registry())
+    for run, task in (
+        (CASE_RUN.upper(), TASK.upper()),
+        (CASE_RUN, TASK),
+        (CASE_RUN.title(), TASK),
+    ):
+        present(monkeypatch, run, task)
+        assert await session.attribute_current_call("developer-01", "developer") == CASE_RUN
+    assert {u["session_id"] for u in reg.upserts} == {CASE_RUN}
 
 
 async def test_a_memo_hit_is_per_agent(records, monkeypatch):
