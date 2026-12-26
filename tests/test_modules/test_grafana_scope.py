@@ -269,6 +269,9 @@ async def test_malformed_rule_data_is_refused_before_any_request(
             "model": {"datasource": {"uid": "prom-1"}},
             "DatasourceUid": "pg-prod",
         },
+        # Go's EqualFold also folds U+017F (long s) to "s"; Python's casefold agrees.
+        {"refId": "A", "datasourceUid": "prom-1", "data\u017fourceUid": "pg-prod"},
+        {"refId": "A", "datasourceUid": "prom-1", "model": {"data\u017fource": {"uid": "pg-prod"}}},
     ],
 )
 async def test_a_case_variant_key_is_refused_before_any_request(
