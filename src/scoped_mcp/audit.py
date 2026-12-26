@@ -249,9 +249,12 @@ _JWT_RE = re.compile(
 _BEARER_RE = re.compile(r"(?i)\bbearer\s++[A-Za-z0-9._~+/=-]{8,}+")
 _LONG_HEX_RE = re.compile(r"\b[A-Fa-f0-9]{32,}+\b")
 _GH_PAT_RE = re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}+\b")
-# Fine-grained GitHub PATs carry underscores, so there is no trailing \b.
-_GH_FINE_PAT_RE = re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}+")
-_ANTHROPIC_KEY_RE = re.compile(r"\bsk-ant-[A-Za-z0-9_-]{20,}+")
+# Fine-grained GitHub PATs carry underscores, so there is no trailing \b. These prefixes, and
+# the Authorization pass below, have no leading boundary either: `\b` fails after an
+# underscore (`proxy_authorization`, `X_github_pat_...`) and after an ANSI colour code
+# (`\x1b[1m`), whose final byte is a letter. The prefixes are distinctive enough without one.
+_GH_FINE_PAT_RE = re.compile(r"github_pat_[A-Za-z0-9_]{20,}+")
+_ANTHROPIC_KEY_RE = re.compile(r"sk-ant-[A-Za-z0-9_-]{20,}+")
 # An Authorization (or Proxy-Authorization) header written into text: a curl command
 # line, a header dump in an exception. The credential after the optional scheme goes,
 # whatever the scheme (Basic, token, none). The key-name pass cannot see a header inside a
@@ -262,7 +265,7 @@ _ANTHROPIC_KEY_RE = re.compile(r"\bsk-ant-[A-Za-z0-9_-]{20,}+")
 # ends the credential, so a value another pass already replaced
 # (`<redacted-bearer>`) is not matched again.
 _AUTH_HEADER_LINE_RE = re.compile(
-    r"(?i)(?P<pre>\bauthorization\b(?:\\?+[\"'])?+\s*+[:=]\s*+(?:\\?+[\"'])?+"
+    r"(?i)(?P<pre>authorization\b(?:\\?+[\"'])?+\s*+[:=]\s*+(?:\\?+[\"'])?+"
     r"(?:[A-Za-z][A-Za-z0-9-]*+\s++)?+)"
     r"(?!(?:basic|bearer|token|digest|negotiate)(?![^\s\"'\\,;<]))"
     r"(?!\$)"

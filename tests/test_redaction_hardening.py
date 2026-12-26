@@ -690,6 +690,11 @@ _OPAQUE = "q8w7e6r5" + "t4y3u2i1o0"
         (f'headers={{"authorization": "token {_OPAQUE}"}}', _OPAQUE),
         (f'error: {{\\"Authorization\\": \\"Basic {_BASIC}\\"}}', _BASIC),
         (f"push failed for {_FINE_PAT}", _FINE_PAT),
+        (f"X-Authorization={_OPAQUE}", _OPAQUE),
+        (f"{{'proxy_authorization': 'Basic {_BASIC}'}}", _BASIC),
+        (f"\x1b[1mAuthorization: Basic {_BASIC}\x1b[0m", _BASIC),
+        (f"MY_{_FINE_PAT}", _FINE_PAT),
+        (f"\x1b[31m{_ANTHROPIC}\x1b[0m", _ANTHROPIC),
         (f"export ANTHROPIC_API_KEY={_ANTHROPIC}", _ANTHROPIC),
         (f"AuthenticationError: invalid x-api-key {_ANTHROPIC}", _ANTHROPIC),
     ],
@@ -711,6 +716,10 @@ def test_r3_free_text_credentials_are_redacted(text: str, secret: str) -> None:
         "see the Authorization header docs",
         "authorization_required=true",
         "Authorization: Basic",
+        "Authorization: Bearer",
+        "Authorization: token",
+        "Authorization: Digest",
+        "Authorization: Negotiate",
         "skip-ant-colony",
         "github_pat_",
         'curl -H "Authorization: Bearer $GITEA_TOKEN" https://h/x',
@@ -731,3 +740,15 @@ def test_r3_bearer_keeps_its_own_label() -> None:
 def test_r3_classic_gh_token_keeps_its_label() -> None:
     classic = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2"
     assert _redact_string(f"x {classic} y") == "x <redacted-gh-token> y"
+
+
+@pytest.mark.parametrize("sep", [",", ";"])
+def test_r3_credential_ends_at_a_list_separator(sep: str) -> None:
+    out = _redact_string(f"Authorization: Basic {_BASIC}{sep} next-field")
+    assert _BASIC not in out
+    assert out.endswith(f"{sep} next-field")
+
+
+@pytest.mark.parametrize("value", [b"opaque-bytes-9f2c", ("opaque-" + "tuple9f2c",)])
+def test_r1_plural_names_hide_bytes_and_tuples(value: object) -> None:
+    assert _audit_args({"secrets": value}) == {"secrets": "<redacted>"}
