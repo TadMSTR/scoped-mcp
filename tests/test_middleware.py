@@ -171,3 +171,42 @@ async def test_wrap_keeps_parameter_types_for_validation(agent_ctx):
         with pytest.raises(ToolError):
             await client.call_tool("write_note", {"body": "ok", "count": "abc"})
     assert ran == [("ok", 2)], "a mistyped argument reached the handler"
+
+
+# ── the docstring survives the wrapper ───────────────────────────────────────
+# FastMCP builds a tool's description and its parameter docs from inspect.getdoc(), which
+# does not follow __wrapped__. With __doc__ uncopied, every tool registered through a
+# chain with any middleware (production always has one) was served with no description.
+
+
+async def test_wrap_keeps_the_tool_description_and_parameter_docs(agent_ctx):
+    from fastmcp import FastMCP
+
+    async def query_rows(table: str, limit: int = 10) -> str:
+        """Query rows from one table. At most 100 rows per call.
+
+        Args:
+            table: The table to read, by its bare name.
+            limit: How many rows to return.
+        """
+        return table
+
+    class PassthroughMiddleware:
+        async def __call__(self, agent_ctx, tool_name, kwargs, call_next):
+            return await call_next()
+
+    bare = FastMCP("bare")
+    bare.tool(query_rows)
+    wrapped_server = FastMCP("wrapped")
+    wrapped_server.tool(
+        MiddlewareChain([PassthroughMiddleware()]).wrap("query_rows", query_rows, agent_ctx)
+    )
+
+    (expected,) = await bare.list_tools()
+    (served,) = await wrapped_server.list_tools()
+    assert expected.description, "the bare tool has no description: the test proves nothing"
+    assert "At most 100 rows" in expected.description
+    assert served.description == expected.description
+    table_doc = served.parameters["properties"]["table"].get("description")
+    assert table_doc == expected.parameters["properties"]["table"].get("description")
+    assert table_doc and "bare name" in table_doc

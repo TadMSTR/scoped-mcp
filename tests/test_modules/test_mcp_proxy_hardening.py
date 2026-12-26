@@ -883,3 +883,116 @@ def test_a_subschema_dialect_switch_is_followed() -> None:
         mod = _module({"url": "http://u.test/mcp"}, [_tool("t", schema)])
         assert mod.get_tool_methods(mode=None) == []
     assert hits == []
+
+
+# ── header names and values are checked before httpx/h11 sees them ────────────
+# Only the mapping shape was checked. A non-str value, a name with a space or colon, or a
+# value with CR/LF (a ${VAR} secret read from a file with its newline) passed validate and
+# init, then failed in h11 at discovery, whose error quotes the value into the
+# module_init_failed ops line. Every message here names the header, never its value.
+
+_HDR_SENTINEL = "hdr-sentinel-" + "5f0e3a9c71b2"
+
+
+@pytest.mark.parametrize(
+    ("headers", "named"),
+    [
+        ({"X-Count": 5}, "headers.X-Count"),
+        ({5: "v"}, "headers entry 1"),
+        ({"Bad Name": "v"}, "headers entry 1"),
+        ({"a:b": "v"}, "headers entry 1"),
+        ({"": "v"}, "headers entry 1"),
+        ({"Authorization": f"Bearer {_HDR_SENTINEL}\n"}, "headers.Authorization"),
+        ({"Authorization": f"Bearer {_HDR_SENTINEL}\r\nX-Injected: 1"}, "headers.Authorization"),
+        ({"Authorization": f"Bearer {_HDR_SENTINEL}\x00"}, "headers.Authorization"),
+        ({"Authorization": f"Bearer {_HDR_SENTINEL} "}, "headers.Authorization"),
+        ({"Authorization": f"Bearer {_HDR_SENTINEL}é"}, "headers.Authorization"),
+        ({"Accept": "json", "X-Second": f"{_HDR_SENTINEL}\n"}, "headers.X-Second"),
+    ],
+)
+def test_validator_refuses_bad_header_names_and_values(headers: dict, named: str) -> None:
+    config = {"url": "http://u.test/mcp", "headers": headers}
+    problems = validate_proxy_config(config)
+    assert any(p.startswith(named) for p in problems), problems
+    assert _HDR_SENTINEL not in "; ".join(problems)
+    with pytest.raises(ValueError) as exc:
+        _module(config, [])
+    assert named in str(exc.value)
+    assert _HDR_SENTINEL not in str(exc.value)
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {"Authorization": f"Bearer {_HDR_SENTINEL}"},
+        {"X-User-ID": "research", "CONTEXT7_API_KEY": _HDR_SENTINEL},
+        {"X-Empty": ""},
+        {"X-Spaced": "a b\tc"},
+    ],
+)
+def test_validator_accepts_well_formed_headers(headers: dict) -> None:
+    assert validate_proxy_config({"url": "http://u.test/mcp", "headers": headers}) == []
+
+
+@pytest.mark.parametrize(
+    ("env_value", "header_line"),
+    [
+        # A file-sourced secret keeps its newline; YAML folds it to a trailing space.
+        (_HDR_SENTINEL + "\n", '        Authorization: "Bearer ${P5_UPSTREAM_TOKEN}"\n'),
+        # A YAML escape puts a real CR LF in the middle of the value.
+        (_HDR_SENTINEL, '        X-Mid: "${P5_UPSTREAM_TOKEN}\\r\\nX-Injected: 1"\n'),
+    ],
+)
+def test_scoped_mcp_validate_refuses_a_header_value_h11_would_refuse(
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    env_value: str,
+    header_line: str,
+) -> None:
+    """load_manifest reports only the error class (its messages can hold expanded
+    secrets), so the refusal is checked by exit code against the clean manifest below."""
+    import argparse
+
+    from scoped_mcp.server import _run_validate
+
+    monkeypatch.setenv("P5_UPSTREAM_TOKEN", env_value)
+    path = tmp_path / "m.yml"
+    path.write_text(
+        "agent_type: test\n"
+        "modules:\n"
+        "  proxy:\n"
+        "    type: mcp_proxy\n"
+        "    config:\n"
+        "      url: http://u.test/mcp\n"
+        "      headers:\n" + header_line
+    )
+    with pytest.raises(SystemExit) as code:
+        _run_validate(argparse.Namespace(manifest=str(path)))
+    assert code.value.code == 1
+    out = capsys.readouterr()
+    assert "INVALID" in out.err
+    assert _HDR_SENTINEL not in out.err + out.out
+
+
+def test_scoped_mcp_validate_accepts_a_clean_header_secret(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import argparse
+
+    from scoped_mcp.server import _run_validate
+
+    monkeypatch.setenv("P5_UPSTREAM_TOKEN", _HDR_SENTINEL)
+    path = tmp_path / "m.yml"
+    path.write_text(
+        "agent_type: test\n"
+        "modules:\n"
+        "  proxy:\n"
+        "    type: mcp_proxy\n"
+        "    config:\n"
+        "      url: http://u.test/mcp\n"
+        "      headers:\n"
+        '        Authorization: "Bearer ${P5_UPSTREAM_TOKEN}"\n'
+    )
+    _run_validate(argparse.Namespace(manifest=str(path)))
+    assert "OK: manifest valid" in capsys.readouterr().err

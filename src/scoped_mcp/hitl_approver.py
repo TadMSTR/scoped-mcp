@@ -55,7 +55,7 @@ from typing import Any
 
 import yaml
 
-from .audit import _key_looks_sensitive
+from .audit import _key_hides_value
 from .hitl import (
     ISSUED_MARKER_DECIDED,
     ISSUED_MARKER_GRACE_SECONDS,
@@ -160,7 +160,7 @@ def _display_value(value: Any, key: str = "", under_secret: bool = False) -> Any
     hides the rest, ``auth: {"scheme": "Basic <b64>"}`` hides the scheme's value, and
     ``password: {"value": ...}`` hides the value. A list's members take the list's key.
     """
-    sensitive = bool(key) and _key_looks_sensitive(key)
+    sensitive = _key_hides_value(key, value)
     if isinstance(value, dict):
         return {k: _display_value(v, k, under_secret or sensitive) for k, v in value.items()}
     if isinstance(value, list):

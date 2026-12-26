@@ -76,6 +76,13 @@ class MiddlewareChain:
             return await _run(0)
 
         call_with_middleware.__name__ = handler.__name__
+        # FastMCP builds the tool description and per-parameter docs from inspect.getdoc(),
+        # which does not follow __wrapped__: without these every wrapped tool is served with
+        # no description. Explicit copies, not functools.update_wrapper, which would also
+        # replace __annotations__ and __dict__ and change the signature FastMCP reads.
+        call_with_middleware.__doc__ = handler.__doc__
+        call_with_middleware.__qualname__ = getattr(handler, "__qualname__", handler.__name__)
+        call_with_middleware.__module__ = getattr(handler, "__module__", __name__)
         try:
             sig = inspect.signature(handler)
             call_with_middleware.__signature__ = sig

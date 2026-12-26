@@ -12,7 +12,10 @@ import pytest
 import structlog
 
 from scoped_mcp.audit import (
+    _ANTHROPIC_KEY_RE,
+    _AUTH_HEADER_LINE_RE,
     _BEARER_RE,
+    _GH_FINE_PAT_RE,
     _GH_PAT_RE,
     _JWT_RE,
     _LONG_HEX_RE,
@@ -59,13 +62,30 @@ _HOSTILE_UNITS = [
     "-s.",
     " s.aaaaaaaaaa",
     "a://b@",
+    "authorization:",
+    "Authorization: Basic ",
+    'authorization=\\"',
+    "Authorization:a",
+    "github_pat_",
+    "-github_pat_a",
+    "sk-ant-",
+    "-sk-ant-a",
 ]
 
 
 @pytest.mark.parametrize("unit", _HOSTILE_UNITS)
 def test_pattern_passes_are_linear(unit: str) -> None:
     hostile = unit * (200_000 // len(unit))
-    for pattern in (_JWT_RE, _BEARER_RE, _LONG_HEX_RE, _GH_PAT_RE, _VAULT_TOKEN_RE):
+    for pattern in (
+        _JWT_RE,
+        _BEARER_RE,
+        _AUTH_HEADER_LINE_RE,
+        _LONG_HEX_RE,
+        _GH_PAT_RE,
+        _GH_FINE_PAT_RE,
+        _ANTHROPIC_KEY_RE,
+        _VAULT_TOKEN_RE,
+    ):
         start = time.perf_counter()
         pattern.sub("x", hostile)
         elapsed = time.perf_counter() - start
@@ -491,3 +511,220 @@ def test_header_family_names_select_env_values_for_redaction() -> None:
         assert _name_holds_secret(name), name
     for name in ("AUTHOR", "COOKIE_POLICY", "CREDENTIALS_PATH", "AUTH_URL"):
         assert not _name_holds_secret(name), name
+
+
+# ── name registry: header, cookie, credential, masterauth and plural names ─────
+# Probe table, written before the change. Each row: the name, what it normalises to, the
+# rule meant to match it. A `Basic <b64>` or an opaque cookie matches no value pattern, so
+# the name is the only guard for all of these.
+#
+#   name                 normalised            rule
+#   auth_header          AUTH_HEADER           exact auth_header
+#   authHeader           AUTH_HEADER           exact auth_header (normalised)
+#   proxyAuthHeader      PROXY_AUTH_HEADER     suffix _AUTH_HEADER
+#   X-Auth-Header        X_AUTH_HEADER         suffix _AUTH_HEADER
+#   request_cookies      REQUEST_COOKIES       suffix _COOKIES
+#   extraCookies         EXTRA_COOKIES         suffix _COOKIES
+#   client_credential    CLIENT_CREDENTIAL     suffix _CREDENTIAL
+#   dbCredential         DB_CREDENTIAL         suffix _CREDENTIAL
+#   REDIS_MASTERAUTH     REDIS_MASTERAUTH      glued MASTERAUTH
+#   redisMasterauth      REDIS_MASTERAUTH      glued MASTERAUTH (plain REDISMASTERAUTH)
+#   passPhrase           PASS_PHRASE           exact passphrase, raw key.lower() only
+#   SecRet               SEC_RET               exact secret, raw key.lower() only
+#
+# Plural collection names hide a value that can hold a secret (text, bytes, a mapping or a
+# list), never a number or None: on forge, `max_tokens` is an int or None in every recorded
+# call, and is a count, not a collection of tokens.
+#
+#   secrets / tokens / passwords / api_keys / apiKeys      exact plural
+#   GITHUB_SECRETS, accessTokens, DB_PASSWORDS, upstream_api_keys   suffix _SECRETS etc.
+
+_R1_NAMES = [
+    "auth_header",
+    "authHeader",
+    "proxyAuthHeader",
+    "X-Auth-Header",
+    "request_cookies",
+    "extraCookies",
+    "client_credential",
+    "dbCredential",
+    "REDIS_MASTERAUTH",
+    "redisMasterauth",
+    "passPhrase",
+    "SecRet",
+]
+
+_R1_PLURAL_NAMES = [
+    "secrets",
+    "tokens",
+    "passwords",
+    "api_keys",
+    "apiKeys",
+    "GITHUB_SECRETS",
+    "accessTokens",
+    "DB_PASSWORDS",
+    "upstream_api_keys",
+]
+
+# Near misses that must stay plain, as names and as values.
+_R1_PLAIN = [
+    "author",
+    "authority",
+    "header_count",
+    "auth_header_name",
+    "cookie_policy",
+    "cookies_enabled_count",
+    "credential_type",
+    "credentialId",
+    "masterauth_enabled",
+    "secrets_path",
+    "tokens_used",
+    "api_keys_count",
+    "keys",
+]
+
+
+def _audit_args(args: dict[str, object]) -> object:
+    from scoped_mcp.audit import _sanitize_processor
+
+    return _sanitize_processor(None, "info", {"event": "tool_call", "args": args})["args"]
+
+
+@pytest.mark.parametrize("name", _R1_NAMES)
+def test_r1_names_are_redacted_in_the_audit_record_and_hitl_summary(name: str) -> None:
+    from scoped_mcp.hitl import _build_arguments_summary
+
+    basic = "Basic dXNlcjpodW50ZXIyLXBsYWlu"
+    assert _key_looks_sensitive(name)
+    assert _audit_args({name: basic}) == {name: "<redacted>"}
+    assert _build_arguments_summary({name: basic}) == {name: "<redacted>"}
+
+
+@pytest.mark.parametrize("name", _R1_PLURAL_NAMES)
+def test_r1_plural_names_hide_a_collection_of_secrets(name: str) -> None:
+    from scoped_mcp.hitl import _build_arguments_summary
+    from scoped_mcp.hitl_approver import _display_value
+
+    opaque = "opaque-" + "9f2c4e7a1b"
+    for value in ({"github": opaque}, [opaque], opaque):
+        assert _audit_args({name: value}) == {name: "<redacted>"}, value
+        assert _build_arguments_summary({name: value}) == {name: "<redacted>"}, value
+        assert opaque not in json.dumps(_display_value({name: value})), value
+
+
+@pytest.mark.parametrize("value", [1000, 0.5, None])
+@pytest.mark.parametrize("name", ["max_tokens", "maxTokens", "tokens", "secrets"])
+def test_r1_a_number_or_none_under_a_plural_name_is_kept(name: str, value: object) -> None:
+    from scoped_mcp.hitl_approver import _display_value
+
+    assert _audit_args({name: value}) == {name: value}
+    assert _display_value({name: value}) == {name: value}
+
+
+def test_r1_singular_names_still_hide_a_number() -> None:
+    # The number exemption is for plural names only: a PIN under `secret` stays hidden.
+    assert _audit_args({"secret": 482913, "client_credential": 482913}) == {
+        "secret": "<redacted>",
+        "client_credential": "<redacted>",
+    }
+
+
+def test_r1_tool_call_with_secrets_mapping_and_api_keys_list() -> None:
+    from scoped_mcp.hitl import _build_arguments_summary
+
+    opaque = "opaque-" + "71d0e5c3aa"
+    args = {"secrets": {"github": opaque}, "api_keys": [opaque], "title": "keep"}
+    for out in (_audit_args(args), _build_arguments_summary(args)):
+        assert opaque not in json.dumps(out)
+        assert out["title"] == "keep"
+
+
+@pytest.mark.parametrize("name", _R1_PLAIN)
+def test_r1_near_misses_stay_plain(name: str) -> None:
+    from scoped_mcp.hitl_approver import _display_value
+
+    assert not _key_looks_sensitive(name)
+    assert _audit_args({name: "plain-value-42"}) == {name: "plain-value-42"}
+    assert _display_value({name: "plain-value-42"}) == {name: "plain-value-42"}
+
+
+@pytest.mark.parametrize("name", ["REDIS_MASTERAUTH", "UPSTREAM_AUTH_HEADER", "GITHUB_TOKENS"])
+def test_r1_env_value_under_a_new_name_is_redacted_by_value(name: str) -> None:
+    try:
+        configure_value_redaction(environ={name: "shapeless-value-77"})
+        assert _redact_string("got shapeless-value-77 back") == f"got <redacted-value:{name}> back"
+    finally:
+        configure_value_redaction(environ={})
+
+
+def test_r1_raw_lowercase_exact_check_is_the_only_rule_for_odd_case_names() -> None:
+    """`passPhrase` normalises to PASS_PHRASE and `SecRet` to SEC_RET: neither is an
+    exact key, a suffix or a glued suffix. Only the raw `key.lower()` check catches them."""
+    from scoped_mcp.audit import _normalise_key
+
+    for name in ("passPhrase", "SecRet"):
+        assert _normalise_key(name).lower() not in {"passphrase", "secret"}
+        assert _key_looks_sensitive(name), name
+
+
+# ── value patterns in free text: fine-grained PATs, Authorization lines, sk-ant- ──
+# The key name is no help inside a string (a `command`, an exception message, a header
+# dump), so these shapes need value patterns of their own. Built at run time so no literal
+# here looks like a credential to a scanner.
+
+_FINE_PAT = "github" + "_pat_" + "11ABCDEFG0" + "a1b2c3d4e5f6g7h8i9j0_kLmNoPqRsTuV"
+_ANTHROPIC = "sk-" + "ant-" + "api03-" + "Zx9Yw8Vu7Ts6Rq5Po4Nm3Lk2Ji1Hg0Fe-dCbA"
+_BASIC = "dXNlcjpo" + "dW50ZXIyLXBsYWlu"
+_OPAQUE = "q8w7e6r5" + "t4y3u2i1o0"
+
+
+@pytest.mark.parametrize(
+    ("text", "secret"),
+    [
+        (f"curl -H 'Authorization: token {_FINE_PAT}' https://api.github.com/user", _FINE_PAT),
+        (f"curl -H 'Authorization: Basic {_BASIC}' https://h/x", _BASIC),
+        (f"curl -H 'Authorization: token {_OPAQUE}' https://h/x", _OPAQUE),
+        (f"curl -H 'Authorization: {_OPAQUE}' https://h/x", _OPAQUE),
+        (f"curl -H 'Proxy-Authorization: Basic {_BASIC}' https://h/x", _BASIC),
+        (f"401: request headers {{'Authorization': 'Basic {_BASIC}'}}", _BASIC),
+        (f'headers={{"authorization": "token {_OPAQUE}"}}', _OPAQUE),
+        (f'error: {{\\"Authorization\\": \\"Basic {_BASIC}\\"}}', _BASIC),
+        (f"push failed for {_FINE_PAT}", _FINE_PAT),
+        (f"export ANTHROPIC_API_KEY={_ANTHROPIC}", _ANTHROPIC),
+        (f"AuthenticationError: invalid x-api-key {_ANTHROPIC}", _ANTHROPIC),
+    ],
+)
+def test_r3_free_text_credentials_are_redacted(text: str, secret: str) -> None:
+    from scoped_mcp.hitl import _build_arguments_summary
+
+    assert secret not in _redact_string(text)
+    assert secret not in json.dumps(_audit_args({"command": text}))
+    assert secret not in json.dumps(_build_arguments_summary({"command": text}))
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "the authorization step failed",
+        "Authorization: ",
+        "Authorization:",
+        "see the Authorization header docs",
+        "authorization_required=true",
+        "Authorization: Basic",
+        "skip-ant-colony",
+        "github_pat_",
+    ],
+)
+def test_r3_prose_without_a_credential_is_unchanged(text: str) -> None:
+    assert _redact_string(text) == text
+
+
+def test_r3_bearer_keeps_its_own_label() -> None:
+    out = _redact_string("Authorization: Bearer " + _OPAQUE)
+    assert _OPAQUE not in out
+    assert out == "Authorization: <redacted-bearer>"
+
+
+def test_r3_classic_gh_token_keeps_its_label() -> None:
+    classic = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2"
+    assert _redact_string(f"x {classic} y") == "x <redacted-gh-token> y"

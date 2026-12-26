@@ -93,6 +93,37 @@ def test_build_middleware_appends_otel_when_endpoint_set(monkeypatch) -> None:
     assert [type(m) for m in mw] == [SessionAttributionMiddleware, OtelMiddleware]
 
 
+def test_build_middleware_logs_when_requested_tracing_cannot_load(monkeypatch) -> None:
+    """The endpoint asks for tracing and the OTel import fails: startup goes on without
+    it, and one ops warning says so, with the exception type and not its text."""
+    import structlog
+
+    from scoped_mcp.contrib import otel
+
+    def _missing() -> None:
+        raise ModuleNotFoundError("No module named 'exporter-sentinel-77'")
+
+    monkeypatch.setattr(otel, "install_tracer_provider", _missing)
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector.test:4317")
+    with structlog.testing.capture_logs() as logs:
+        mw = _build_middleware("agent-x", "research", _state(), None, None, None)
+    assert [type(m) for m in mw] == [SessionAttributionMiddleware]
+    hits = [r for r in logs if r.get("event") == "otel_unavailable"]
+    assert len(hits) == 1, logs
+    assert hits[0]["log_level"] == "warning"
+    assert hits[0]["error_type"] == "ModuleNotFoundError"
+    assert "exporter-sentinel-77" not in repr(hits[0])
+
+
+def test_build_middleware_logs_nothing_when_tracing_is_not_requested(monkeypatch) -> None:
+    import structlog
+
+    monkeypatch.delenv("OTEL_EXPORTER_OTLP_ENDPOINT", raising=False)
+    with structlog.testing.capture_logs() as logs:
+        _build_middleware("agent-x", "research", _state(), None, None, None)
+    assert not [r for r in logs if r.get("event") == "otel_unavailable"]
+
+
 # ── _run_validate + main() dispatch ───────────────────────────────────────────
 
 _VALID_MANIFEST = """\

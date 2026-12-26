@@ -118,6 +118,36 @@ def _is_finite(number: int | float) -> bool:
         return False
 
 
+# What httpx and h11 accept, so a header that would fail at discovery fails validation
+# instead. A name is an RFC 9110 token. A value is ASCII (httpx encodes a str value as
+# ASCII), empty or visible characters with single runs of space or tab between them: h11
+# refuses NUL, CR, LF and the other whitespace controls anywhere, and leading or trailing
+# space. A ${VAR} secret read from a file with its trailing newline fails here.
+_HEADER_NAME_RE = re.compile(r"[-!#$%&'*+.^_`|~0-9A-Za-z]+")
+_HEADER_VALUE_RE = re.compile(r"(?:[\x21-\x7e]+(?:[ \t]+[\x21-\x7e]+)*)?")
+
+
+def _header_problems(headers: dict[Any, Any]) -> list[str]:
+    """One message per bad header. A name is shown only when it is a valid token; a value
+    is never shown, since it is usually a credential (h11's own error quotes it)."""
+    problems: list[str] = []
+    for i, (name, value) in enumerate(headers.items()):
+        if not isinstance(name, str) or not _HEADER_NAME_RE.fullmatch(name):
+            problems.append(
+                f"headers entry {i + 1}: the name must be a non-empty HTTP token "
+                "(letters, digits and !#$%&'*+-.^_`|~; no spaces or colons)"
+            )
+            continue
+        if not isinstance(value, str):
+            problems.append(f"headers.{name}: the value must be a string")
+        elif not _HEADER_VALUE_RE.fullmatch(value):
+            problems.append(
+                f"headers.{name}: the value must be ASCII text with no CR, LF, NUL or other "
+                "control characters and no leading or trailing whitespace"
+            )
+    return problems
+
+
 def validate_proxy_config(config: dict[str, Any]) -> list[str]:
     """Problems with the config's shape and its typed keys, one string each.
 
@@ -153,6 +183,8 @@ def validate_proxy_config(config: dict[str, Any]) -> list[str]:
     headers_ok = headers is None or isinstance(headers, dict)
     if not headers_ok:
         errors.append("headers must be a mapping of header name to value")
+    else:
+        errors.extend(_header_problems(headers or {}))
     forward = config.get("forward_identity", False)
     if not isinstance(forward, bool):
         errors.append("forward_identity must be true or false")

@@ -5,6 +5,44 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.27.0] — unreleased
+
+Wider audit redaction for credential names and free-text credential shapes, validation of
+`mcp_proxy` header names and values, tool descriptions restored under middleware, and
+tests that pin wiring a code review found unpinned. From a code review of 1.25.0 and 1.26.0.
+
+### Changed
+- **More argument names are redacted in the audit record and the HITL views.** Names
+  ending `_AUTH_HEADER`, `_COOKIES` or `_CREDENTIAL`, an exact `auth_header` (so
+  `authHeader`), and `MASTERAUTH` glued on (`REDIS_MASTERAUTH`, `redisMasterauth`). The
+  same names select environment values for by-value redaction.
+- **Plural names for a collection of secrets are redacted:** `secrets`, `tokens`,
+  `passwords`, `api_keys` and names ending `_SECRETS`, `_TOKENS`, `_PASSWORDS` or
+  `_API_KEYS`. They hide text, bytes, mappings and lists. A number or null under such a
+  name is kept, since it is a count (`max_tokens`); a number under a singular secret name
+  is still hidden.
+- **More credential shapes are redacted inside free text** (a command line, an exception
+  message, a header dump): fine-grained GitHub tokens (`github_pat_…`), Anthropic API keys
+  (`sk-ant-…`), and the credential after `Authorization:` or `Proxy-Authorization:` whatever
+  its scheme (`Basic`, `token` or none), including JSON-escaped quotes. A scheme word with
+  nothing after it is left alone.
+- **`mcp_proxy` header names and values are validated.** A name must be a non-empty HTTP
+  token; a value must be an ASCII string with no CR, LF, NUL or other control characters
+  and no leading or trailing whitespace (for example a `${VAR}` secret read with its
+  trailing newline). `scoped-mcp validate` and module startup refuse these, where they used
+  to fail later inside the HTTP client with an error that quoted the value. Messages name
+  the header (when its name is a valid token), never its value. **A manifest that loaded
+  before can be refused now.**
+
+### Fixed
+- **Tool descriptions are served again.** The middleware wrapper did not copy the tool's
+  docstring, so every module tool registered behind middleware (all of them, since session
+  attribution is always installed) was listed with no description and no parameter
+  documentation.
+- **Requested tracing that cannot load is logged.** With `OTEL_EXPORTER_OTLP_ENDPOINT` set
+  and the OpenTelemetry import failing, the broker now logs one `otel_unavailable` ops
+  warning with the exception type. Startup continues without tracing, as before.
+
 ## [1.26.0] — 2026-12-25
 
 Session attribution bound to the dispatcher's launch record, two operational fixes in
