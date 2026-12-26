@@ -790,6 +790,47 @@ def test_r3_schemeless_credential_followed_by_text_is_redacted(text: str, expect
     assert out == expected
 
 
+# Every scheme the pass knows, by name, so deleting one from the list fails here: a known
+# scheme is kept and only the credential after it goes, and a bare one is left alone.
+_KNOWN_SCHEMES = [
+    "Basic",
+    "Bearer",
+    "Token",
+    "Digest",
+    "Negotiate",
+    "NTLM",
+    "OAuth",
+    "HOBA",
+    "Mutual",
+    "vapid",
+    "DPoP",
+    "AWS4-HMAC-SHA256",
+    "SCRAM-SHA-1",
+    "SCRAM-SHA-256",
+]
+
+
+@pytest.mark.parametrize("scheme", [s for s in _KNOWN_SCHEMES if s != "Bearer"])
+def test_r3_each_known_scheme_is_kept_before_the_credential(scheme: str) -> None:
+    out = _redact_string(f"Authorization: {scheme} {_SCHEMELESS} more")
+    assert out == f"Authorization: {scheme} <redacted-authorization> more"
+
+
+@pytest.mark.parametrize("scheme", _KNOWN_SCHEMES)
+def test_r3_each_known_scheme_alone_is_unchanged(scheme: str) -> None:
+    assert _redact_string(f"Authorization: {scheme}") == f"Authorization: {scheme}"
+
+
+def test_r3_a_tab_after_the_scheme_keeps_it() -> None:
+    out = _redact_string(f"Authorization: Basic\t{_SCHEMELESS}")
+    assert out == "Authorization: Basic\t<redacted-authorization>"
+
+
+def test_r3_a_variable_reference_is_not_taken_as_the_second_run() -> None:
+    out = _redact_string(f"Authorization: {_SCHEMELESS} $NEXT_VAR")
+    assert out == "Authorization: <redacted-authorization> $NEXT_VAR"
+
+
 # Each guard in the value patterns decides an outcome on its own (audit F-02). A real
 # fine-grained PAT is `github_pat_<22>_<59>`: without `_` in the class the match stops at
 # the inner underscore and the secret tail stays. The same for an `sk-ant-` key with `_`.
