@@ -9,12 +9,25 @@ as defense in depth.
 Config:
     db_dir (str): required — directory holding per-agent DB files. Created with
         mode 0o700 if it does not exist.
+    max_rows (int): optional — most rows ``query`` returns. Default 1000.
+    max_result_bytes (int): optional — most bytes of row data ``query`` returns,
+        counting UTF-8 text and blob bytes and 8 per number. Also the longest
+        single value a query may build. Default 10 MiB.
+    max_query_seconds (float): optional — wall-clock limit on every statement,
+        reads and writes. A statement still running is aborted. Default 10.
+
+``query`` returns ``{"rows": [...], "truncated": bool}``. ``truncated`` is true
+when rows were left out because of ``max_rows`` or ``max_result_bytes``.
 
 Required credentials: none (SQLite uses a local file).
 """
 
 from __future__ import annotations
 
+import asyncio
+import math
+import sqlite3
+import time
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -53,6 +66,64 @@ _ALLOWED_COL_TYPES = {
 }
 
 
+DEFAULT_MAX_ROWS = 1000
+DEFAULT_MAX_RESULT_BYTES = 10 * 1024 * 1024
+DEFAULT_MAX_QUERY_SECONDS = 10.0
+# SQLite's default hard limit on one string or blob (SQLITE_MAX_LENGTH). A larger
+# setlimit is silently clamped to it, and one past a C int overflows.
+_SQLITE_MAX_LENGTH = 1_000_000_000
+# Added to the per-value limit for the record SQLite's sorter builds from a whole row
+# (ORDER BY, DISTINCT, GROUP BY): its header is up to 9 bytes per column, and 2000
+# columns (SQLITE_LIMIT_COLUMN's default) fit well inside this.
+_RECORD_HEADROOM = 64 * 1024
+# VM instructions between deadline checks: frequent enough that an abort lands
+# within milliseconds of the deadline, rare enough to cost nothing measurable.
+_PROGRESS_INTERVAL = 1000
+
+
+def _positive_int(config: dict, key: str, default: int) -> int:
+    value = config.get(key, default)
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"sqlite '{key}' must be a positive integer")
+    return value
+
+
+def _positive_seconds(config: dict, key: str, default: float) -> float:
+    value = config.get(key, default)
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int | float)
+        or not math.isfinite(value)
+        or value <= 0
+    ):
+        raise ValueError(f"sqlite '{key}' must be a positive number of seconds")
+    return float(value)
+
+
+def _value_bytes(value: Any) -> int:
+    if isinstance(value, str):
+        return len(value.encode("utf-8"))
+    if isinstance(value, bytes):
+        return len(value)
+    return 8
+
+
+def _length_limited_connection(max_length: int) -> type[sqlite3.Connection]:
+    """A sqlite3.Connection class that caps any single string or blob at ``max_length``.
+
+    Passed to ``sqlite3.connect`` as ``factory``, so the limit is set inside
+    aiosqlite's own thread before any statement runs. SQLite then refuses to build
+    an oversized value (``randomblob(1e9)``) instead of allocating it.
+    """
+
+    class _LengthLimited(sqlite3.Connection):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, max_length)
+
+    return _LengthLimited
+
+
 class SqliteModule(ToolModule):
     name: ClassVar[str] = "sqlite"
     required_credentials: ClassVar[list[str]] = []
@@ -73,6 +144,24 @@ class SqliteModule(ToolModule):
         dir_path.mkdir(parents=True, exist_ok=True, mode=0o700)
         self._db_dir = dir_path
         self._db_file = dir_path / f"agent_{agent_ctx.agent_id}.db"
+        self._max_rows = _positive_int(config, "max_rows", DEFAULT_MAX_ROWS)
+        self._max_result_bytes = _positive_int(config, "max_result_bytes", DEFAULT_MAX_RESULT_BYTES)
+        if self._max_result_bytes > _SQLITE_MAX_LENGTH:
+            raise ValueError(
+                f"sqlite 'max_result_bytes' must be at most {_SQLITE_MAX_LENGTH} "
+                "(SQLite's largest string or blob)"
+            )
+        self._max_seconds = _positive_seconds(
+            config, "max_query_seconds", DEFAULT_MAX_QUERY_SECONDS
+        )
+        # The headroom lets a sort carry a row whose one value is at the cap. It is at
+        # most the cap itself, so no value is ever built past twice max_result_bytes.
+        self._read_factory = _length_limited_connection(
+            min(
+                self._max_result_bytes + min(self._max_result_bytes, _RECORD_HEADROOM),
+                _SQLITE_MAX_LENGTH,
+            )
+        )
 
     def _validate_sql(self, sql: str, read_only: bool) -> None:
         """Parse and validate SQL. Raises ScopeViolation on policy violations.
@@ -106,30 +195,83 @@ class SqliteModule(ToolModule):
                 f"Read-only mode: only SELECT statements are allowed, got {type(stmt).__name__}"
             )
 
-    async def _execute(self, sql: str, params: tuple = ()) -> list[dict[str, Any]]:
-        async with aiosqlite.connect(self._db_file) as conn:
+    async def _bound_time(self, conn: aiosqlite.Connection) -> None:
+        """Abort any statement on ``conn`` still running ``max_query_seconds`` from now."""
+        deadline = time.monotonic() + self._max_seconds
+
+        def _past_deadline() -> int:
+            return 1 if time.monotonic() > deadline else 0
+
+        await conn.set_progress_handler(_past_deadline, _PROGRESS_INTERVAL)
+
+    def _timeout(self) -> TimeoutError:
+        return TimeoutError(
+            f"statement aborted: it ran longer than max_query_seconds ({self._max_seconds:g})"
+        )
+
+    async def _execute(self, sql: str, params: tuple = ()) -> dict[str, Any]:
+        rows: list[dict[str, Any]] = []
+        total = 0
+        truncated = False
+        async with aiosqlite.connect(
+            self._db_file, factory=self._read_factory, timeout=self._max_seconds
+        ) as conn:
             conn.row_factory = aiosqlite.Row
-            cursor = await conn.execute(sql, params)
-            rows = await cursor.fetchall()
-            return [dict(row) for row in rows]
+            await self._bound_time(conn)
+            try:
+                cursor = await conn.execute(sql, params)
+                # One row at a time, counted as it arrives: a batch fetch would build
+                # every row of the batch (up to max_rows values of max_result_bytes
+                # each) before the byte cap saw any of them.
+                while (row := await cursor.fetchone()) is not None:
+                    # A row past max_rows tells a full result from a truncated one.
+                    if len(rows) == self._max_rows:
+                        truncated = True
+                        break
+                    record = dict(row)
+                    size = sum(_value_bytes(v) for v in record.values())
+                    if total + size > self._max_result_bytes:
+                        truncated = True
+                        break
+                    total += size
+                    rows.append(record)
+            except sqlite3.OperationalError as exc:
+                if str(exc) == "interrupted":
+                    raise self._timeout() from None
+                raise
+        return {"rows": rows, "truncated": truncated}
 
     async def _execute_write(self, sql: str, params: tuple = ()) -> int:
-        async with aiosqlite.connect(self._db_file) as conn:
-            cursor = await conn.execute(sql, params)
+        # The progress handler doesn't run while SQLite waits on another connection's
+        # lock, so that wait gets its own bound (the busy timeout) of the same length.
+        async with aiosqlite.connect(self._db_file, timeout=self._max_seconds) as conn:
+            await self._bound_time(conn)
+            try:
+                cursor = await conn.execute(sql, params)
+            except sqlite3.OperationalError as exc:
+                if str(exc) == "interrupted":
+                    raise self._timeout() from None
+                raise
             await conn.commit()
             return cursor.rowcount
 
     @tool(mode="read")
-    async def query(self, sql: str) -> list[dict[str, Any]]:
+    async def query(self, sql: str) -> dict[str, Any]:
         """Execute a SELECT query against this agent's database file.
+
+        Results are bounded: at most max_rows rows and max_result_bytes of data
+        (configured per manifest), and a statement running past max_query_seconds
+        is aborted with an error.
 
         Args:
             sql: A SELECT statement.
 
         Returns:
-            List of result rows as dicts.
+            {"rows": [row dicts], "truncated": true if rows were left out by a limit}.
         """
-        self._validate_sql(sql, read_only=True)
+        # sqlglot parses in a worker thread: its cost grows with the input, and the
+        # event loop serves every other module on this broker.
+        await asyncio.to_thread(self._validate_sql, sql, True)
         return await self._execute(sql)
 
     @tool(mode="read")
@@ -139,7 +281,7 @@ class SqliteModule(ToolModule):
         Returns:
             List of table names.
         """
-        async with aiosqlite.connect(self._db_file) as conn:
+        async with aiosqlite.connect(self._db_file, factory=self._read_factory) as conn:
             cursor = await conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
             )
@@ -156,7 +298,7 @@ class SqliteModule(ToolModule):
         Returns:
             Number of rows affected.
         """
-        self._validate_sql(sql, read_only=False)
+        await asyncio.to_thread(self._validate_sql, sql, False)
         return await self._execute_write(sql)
 
     @tool(mode="write")

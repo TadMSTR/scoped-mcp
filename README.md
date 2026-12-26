@@ -483,6 +483,10 @@ flowchart LR
 | `filesystem` | `PrefixScope` — `agents/{agent_id}/` | `read_file`, `list_dir` | `write_file`, `delete_file` |
 | `sqlite` | Per-agent DB file — `{db_dir}/agent_{agent_id}.db` | `query`, `list_tables` | `execute`, `create_table` |
 
+Both have limits with defaults: `filesystem` a size limit (`max_file_bytes`), `sqlite`
+size and time limits (`max_rows`, `max_result_bytes`, `max_query_seconds`). See
+[manifest-schema.md](docs/manifest-schema.md#limits-and-allowlists-in-the-other-built-in-modules).
+
 ### Notifications
 
 Notification modules are **write-only by design** — every agent needs to send alerts, but no agent should see webhook URLs, SMTP passwords, or API tokens.
@@ -494,6 +498,10 @@ Notification modules are **write-only by design** — every agent needs to send 
 | `matrix` | Matrix homeserver | Access token | Room allowlist |
 | `slack_webhook` | Slack incoming webhook | Webhook URL | One webhook = one channel |
 | `discord_webhook` | Discord webhook | Webhook URL | One webhook = one channel |
+
+Since v1.28.0, agent text sent through `slack_webhook` or `discord_webhook` notifies no one:
+`@everyone`, `@here`, channel, role and user mentions, and Slack masked links
+(`<url|label>`), are shown as text. Slack still links a bare URL.
 
 ### Proxy
 
@@ -676,7 +684,7 @@ start partially configured.
 | `matrix` | `MATRIX_HOMESERVER`, `MATRIX_ACCESS_TOKEN` | — |
 | `slack_webhook` | `SLACK_WEBHOOK_URL` | — |
 | `discord_webhook` | `DISCORD_WEBHOOK_URL` | — |
-| `http_proxy` | — (dynamic; see module config) | — |
+| `http_proxy` | each `allowed_services[*].credential_key` (since v1.28.0) | — |
 | `grafana` | `GRAFANA_URL`, `GRAFANA_SERVICE_ACCOUNT_TOKEN` | — |
 | `influxdb` | `INFLUXDB_URL`, `INFLUXDB_TOKEN` | `INFLUXDB_ORG` (overrides `config.org`) |
 

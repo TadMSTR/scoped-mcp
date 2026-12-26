@@ -6,6 +6,8 @@ private (_-prefixed) — do not re-export from __init__.py.
 
 from __future__ import annotations
 
+import csv
+import io
 import re
 from typing import Any
 
@@ -17,7 +19,10 @@ _RFC3339 = re.compile(
 )
 _DURATION = re.compile(r"^-?[0-9]+(ns|us|µs|ms|s|m|h|d|w|mo|y)$")
 
-_ALLOWED_OPS: frozenset[str] = frozenset({"==", "!=", "<", "<=", ">", ">=", "=~", "!~"})
+# No =~ / !~: Flux needs a regexp operand there, and a string literal never was one, so
+# those ops only ever produced invalid Flux. A regex renderer would be new injection
+# surface on the query path; they stay out until something needs them.
+_ALLOWED_OPS: frozenset[str] = frozenset({"==", "!=", "<", "<=", ">", ">="})
 _LOGICAL_OPS: frozenset[str] = frozenset({"and", "or"})
 
 
@@ -132,19 +137,53 @@ def _render_field_value(value: Any) -> str:
     raise ValueError(f"Unsupported field value type: {type(value).__name__}")
 
 
-def _parse_flux_csv(csv_text: str) -> list[dict[str, Any]]:
-    """Parse annotated CSV returned by the InfluxDB v2 query API."""
-    rows: list[dict[str, Any]] = []
-    headers: list[str] = []
+class FluxQueryError(Exception):
+    """InfluxDB answered 200 with an in-band error table instead of results."""
 
-    for line in csv_text.splitlines():
-        if not line or line.startswith("#"):
+
+_FLUX_ERROR_HEADER = ["", "error", "reference"]
+
+
+def _parse_flux_csv(csv_text: str) -> list[dict[str, Any]]:
+    """Parse annotated CSV returned by the InfluxDB v2 query API.
+
+    Annotated CSV is a sequence of tables. Each starts after a blank line, or with
+    its own ``#datatype``/``#group``/``#default`` annotation rows, and has its own
+    header row, so a header is read again at each of those boundaries. Fields are
+    read with the csv module, so a quoted value holding a comma or newline stays one
+    field. The leading annotation column (empty name) is dropped from each row.
+
+    Rows are split only at CR and LF (``newline=""``), the only line breaks InfluxDB's
+    CSV writer quotes. ``str.splitlines`` also splits at U+2028, U+0085, ``\x1c`` and
+    others, which InfluxDB leaves unquoted inside a value, so a stored value holding one
+    could cut its row in two and forge a second row.
+
+    Raises FluxQueryError when a table is Flux's in-band error table, whose header is
+    exactly ``,error,reference``: that is a failed query, not data. A data table that
+    merely has ``error`` and ``reference`` among its columns is data.
+    """
+    rows: list[dict[str, Any]] = []
+    headers: list[str] | None = None
+    in_annotations = False
+
+    for record in csv.reader(io.StringIO(csv_text, newline="")):
+        if not record or all(cell == "" for cell in record):
+            headers = None  # blank line: the next table brings its own header
+            in_annotations = False
             continue
-        parts = line.split(",")
-        if not headers:
-            headers = parts
+        if record[0].startswith("#"):
+            if not in_annotations:
+                headers = None  # an annotation group opens a new table
+            in_annotations = True
             continue
-        if len(parts) >= len(headers):
-            rows.append(dict(zip(headers, parts, strict=False)))
+        in_annotations = False
+        if headers is None:
+            headers = record
+            continue
+        row = {h: v for h, v in zip(headers, record, strict=False) if h != ""}
+        if headers == _FLUX_ERROR_HEADER:
+            message = str(row.get("error", ""))[:500]
+            raise FluxQueryError(f"InfluxDB query failed: {message}")
+        rows.append(row)
 
     return rows

@@ -198,7 +198,7 @@ async def test_two_agents_cannot_see_each_others_data(
     tables_a = await mod_a.list_tables()
     rows_a = await mod_a.query("SELECT value FROM secrets")
     assert "secrets" in tables_a
-    assert rows_a == [{"value": "agent-a-only"}]
+    assert rows_a == {"rows": [{"value": "agent-a-only"}], "truncated": False}
 
     # Agent B sees no tables at all in its own file.
     tables_b = await mod_b.list_tables()
@@ -217,7 +217,7 @@ async def test_agent_data_persists_across_module_instances(
 
     mod_2 = SqliteModule(agent_ctx=agent_ctx, credentials={}, config={"db_dir": str(db_dir)})
     rows = await mod_2.query("SELECT value FROM state")
-    assert rows == [{"value": "persisted"}]
+    assert rows == {"rows": [{"value": "persisted"}], "truncated": False}
 
 
 def test_db_dir_created_with_restrictive_mode(tmp_path, agent_ctx: AgentContext) -> None:
@@ -227,3 +227,14 @@ def test_db_dir_created_with_restrictive_mode(tmp_path, agent_ctx: AgentContext)
     SqliteModule(agent_ctx=agent_ctx, credentials={}, config={"db_dir": str(db_dir)})
     assert db_dir.exists()
     assert (db_dir.stat().st_mode & 0o777) == 0o700
+
+
+@pytest.mark.asyncio
+async def test_vacuum_into_is_refused_and_writes_no_file(tmp_path, agent_ctx: AgentContext) -> None:
+    """VACUUM INTO copies the whole database to any path: sqlglot reads it as a Command."""
+    mod = SqliteModule(agent_ctx=agent_ctx, credentials={}, config={"db_dir": str(tmp_path / "db")})
+    await mod.create_table("t", {"x": "INTEGER"})
+    target = tmp_path / "copy.db"
+    with pytest.raises(ScopeViolation, match="not allowed"):
+        await mod.execute(f"VACUUM INTO '{target}'")
+    assert not target.exists()

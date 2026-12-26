@@ -41,6 +41,7 @@ def _mock_module_cls():
     """A mock module class whose instances report no tools."""
     mock_cls = MagicMock()
     mock_cls.required_credentials = []
+    mock_cls.credential_keys.return_value = ([], [])
     mock_cls.optional_credentials = []
     mock_cls.return_value.get_tool_methods.return_value = []
     return mock_cls

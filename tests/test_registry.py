@@ -141,6 +141,7 @@ def test_build_server_init_failure_is_isolated(agent_ctx: AgentContext) -> None:
 
     bad_cls = MagicMock()
     bad_cls.required_credentials = []
+    bad_cls.credential_keys.return_value = ([], [])
     bad_cls.optional_credentials = []
     bad_cls.side_effect = ValueError("missing required config field")
 
@@ -219,6 +220,7 @@ def _mock_module_cls():
     """Return a mock module class whose instances report no tools."""
     mock_cls = MagicMock()
     mock_cls.required_credentials = []
+    mock_cls.credential_keys.return_value = ([], [])
     mock_cls.optional_credentials = []
     mock_instance = mock_cls.return_value
     mock_instance.get_tool_methods.return_value = []
@@ -760,6 +762,7 @@ async def test_tool_names_are_single_prefixed(agent_ctx: AgentContext) -> None:
 
     mock_cls = MagicMock()
     mock_cls.required_credentials = []
+    mock_cls.credential_keys.return_value = ([], [])
     mock_cls.optional_credentials = []
 
     mock_instance = _make_mock(agent_ctx)
@@ -1220,6 +1223,7 @@ async def test_build_server_optional_module_init_failure_stays_healthy(
     scoped_mcp_status to unhealthy."""
     bad_cls = MagicMock()
     bad_cls.required_credentials = []
+    bad_cls.credential_keys.return_value = ([], [])
     bad_cls.optional_credentials = []
     bad_cls.side_effect = ConnectionRefusedError("claudebox offline")
 
@@ -1252,6 +1256,7 @@ async def test_build_server_non_optional_init_failure_still_degrades(
     healthy — SMCP-31 must not weaken fault isolation for modules that aren't flagged."""
     bad_cls = MagicMock()
     bad_cls.required_credentials = []
+    bad_cls.credential_keys.return_value = ([], [])
     bad_cls.optional_credentials = []
     bad_cls.side_effect = ValueError("bad config")
 
@@ -1437,4 +1442,64 @@ def test_build_server_redacts_the_fetched_vault_bundle(monkeypatch: pytest.Monke
             build_server(ctx, manifest)
         assert _redact_string("vb-H4tKw8Np2Rz6Qm") == "<redacted-value:vault:some_module_token>"
     finally:
+        configure_value_redaction(environ={})
+
+
+def test_build_server_registers_the_signing_hook_from_the_vault_bundle() -> None:
+    """Wiring: build_server's Vault branch hands the bundle to the signing-hook setup.
+
+    The helper has its own tests above; this pins that build_server calls it, so a
+    broker whose Vault bundle carries signing keys signs its agent-bus events.
+    """
+    import base64
+    from unittest.mock import patch
+
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    from scoped_mcp import credentials_vault
+    from scoped_mcp.audit import configure_value_redaction
+    from scoped_mcp.hooks import _registry, clear_hooks
+
+    key = Ed25519PrivateKey.generate()
+    bundle = {
+        "signing_private_key": base64.b64encode(key.private_bytes_raw()).decode(),
+        "signing_public_key": base64.b64encode(key.public_key().public_bytes_raw()).decode(),
+    }
+
+    class _Src:
+        def __init__(self, **kw: object) -> None:
+            pass
+
+        def fetch(self) -> dict[str, str]:
+            return dict(bundle)
+
+    manifest = Manifest.model_validate(
+        {
+            "agent_type": "test-agent",
+            "credentials": {
+                "source": "vault",
+                "vault": {
+                    "addr": "http://127.0.0.1:8200",
+                    "role_id_env": "R",
+                    "secret_id_env": "S",
+                    "path": "secret/x",
+                },
+            },
+            "modules": {"my-mod": {"type": "mock", "config": {}}},
+        }
+    )
+    ctx = AgentContext(agent_id="test-agent", agent_type="test-agent")
+    clear_hooks()
+    try:
+        with (
+            patch.object(credentials_vault, "VaultCredentialSource", _Src),
+            patch(
+                "scoped_mcp.registry._discover_module_classes",
+                return_value=({"mock": _mock_module_cls()}, {}),
+            ),
+        ):
+            build_server(ctx, manifest)
+        assert len(_registry.get(("agent-bus", "log_event"), [])) == 1
+    finally:
+        clear_hooks()
         configure_value_redaction(environ={})

@@ -5,6 +5,64 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.28.0] — 2026-12-26
+
+Fixes in the built-in modules: credentials, outbound text, resource limits and scope
+checks, plus tests that pin module tool modes and scoping on the outgoing request. From a
+code review of the modules and of 1.27.0.
+
+### Changed
+- **`http_proxy` resolves each service's `credential_key` at startup.** The key is read
+  from the manifest's credential source (env, secrets file or Vault) like any required
+  credential, and its value joins the by-value redaction set (except the values that set
+  skips everywhere: short ones, digit-only ones and bare URL origins; see
+  `docs/module-authoring.md`). Before, the key was never
+  loaded, so requests went out without their `Authorization` header. **A manifest whose
+  key is not set now fails that module at startup** with a `CredentialError` naming the key,
+  and **so does a `credential_key` on a service whose `base_url` isn't `https://`**, so the
+  token is never sent in cleartext.
+  Module authors can declare config-derived keys with the new `credential_keys(config)`
+  classmethod on `ToolModule`; the default returns the class lists, so existing modules are
+  unchanged.
+- **`filesystem` has a size limit and reads and writes regular files only.**
+  `max_file_bytes` (default 10 MiB, bytes on disk) bounds `read_file` and `write_file`. A
+  FIFO, socket or device node under the agent root is refused without blocking. **A file
+  `write_file` creates is now mode `0o600`** (owner only, whatever the umask); before, it
+  was `0o666` less the umask, usually `0o644`. An existing file keeps its mode.
+- **`sqlite` queries are bounded.** `query` returns at most `max_rows` rows (default 1000)
+  and `max_result_bytes` of data (default 10 MiB), and now returns
+  `{"rows": [...], "truncated": bool}` instead of a bare list. Any `query` or `execute`
+  statement still running after `max_query_seconds` (default 10) is aborted, and a wait for
+  another connection's lock ends after the same time. `max_result_bytes` above
+  1,000,000,000 is refused. SQL parsing runs off the event loop.
+- **`influxdb` no longer accepts the `=~` and `!~` filter ops.** They never produced valid
+  Flux. The `query` description no longer says strings are JSON-escaped.
+- **`grafana` `create_alert_rule` applies `allowed_datasources`.** Every query in a rule's
+  `data` must name an allowed datasource or a server-side expression. With no allowlist,
+  only expression-only rules are accepted, the same as `query_datasource`.
+
+### Fixed
+- **`ntfy` sends non-ASCII titles and tags.** It publishes as JSON to the server root
+  (ntfy's "Publish as JSON"), so a title such as `Backup done — 3 errors` is delivered
+  instead of failing as an ASCII header value.
+- **`influxdb` parses annotated CSV per table, with quoting.** A quoted value holding a
+  comma stays one field, rows break only at CR and LF (not at U+2028 or other Unicode line
+  separators inside a value), each table's own header is used, and Flux's in-band error
+  table (header exactly `,error,reference`) is raised as an error instead of being returned
+  as data. Rows no longer carry the empty-named
+  annotation column.
+
+### Security
+- **`slack_webhook` and `discord_webhook` agent text notifies no one.** Slack text has `&`,
+  `<` and `>` escaped, so no mention or masked link (`<url|label>`) can be formed (Slack
+  still links a bare URL); Discord posts carry `allowed_mentions: {"parse": []}`.
+- **`grafana` `create_alert_rule` refuses a case variant of a key it checks**
+  (`DatasourceUID`, `Model`, `UID`, …). Grafana matches JSON keys case-insensitively, so a
+  variant could otherwise name the datasource Grafana uses while the allowlist read another.
+- **`ecosystem.config.js` sets `filter_env: [""]` on every app**, so `pm2 start` passes
+  each broker only its own `env` block, not the starting shell's environment. (`true` does
+  not filter anything in PM2 6.)
+
 ## [1.27.0] — 2026-12-26
 
 Wider audit redaction for credential names and free-text credential shapes, validation of

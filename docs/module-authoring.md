@@ -129,6 +129,29 @@ def __init__(self, agent_ctx, credentials, config):
     )
 ```
 
+If the keys depend on the module's manifest config, override the `credential_keys`
+classmethod instead (since v1.28.0). It receives the module's `config` and returns
+`(required, optional)`; the default returns the two class lists. The registry resolves
+exactly those keys, from the same source, before `__init__` runs, so a missing required key
+stops the module at startup. Every resolved value joins the by-value redaction set, except
+the values that set skips everywhere: short ones, digit-only ones and bare URL origins. A
+sketch, for a module whose config lists services that each may name a key (`http_proxy`'s
+own version also drops duplicates):
+
+```python
+@classmethod
+def credential_keys(cls, config):
+    services = config.get("allowed_services", [])
+    if not isinstance(services, list):
+        return [], []
+    keys = [
+        s["credential_key"]
+        for s in services
+        if isinstance(s, dict) and isinstance(s.get("credential_key"), str) and s["credential_key"]
+    ]
+    return keys, []
+```
+
 **Never** pass credential values to the agent in tool responses. The structlog processor redacts keys ending in `_TOKEN`, `_PASSWORD`, `_SECRET`, `_KEY` from audit logs, but tool return values are not sanitized — that's your responsibility.
 
 ## Writing tests

@@ -166,6 +166,7 @@ def test_for_status_caps_every_text_field():
 def _mock_module_cls():
     mock_cls = MagicMock()
     mock_cls.required_credentials = []
+    mock_cls.credential_keys.return_value = ([], [])
     mock_cls.optional_credentials = []
     mock_cls.return_value.get_tool_methods.return_value = []
     return mock_cls

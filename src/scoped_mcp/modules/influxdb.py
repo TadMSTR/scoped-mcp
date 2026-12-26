@@ -131,10 +131,11 @@ class InfluxDBModule(ToolModule):
             bucket: Bucket name (must be in config.buckets).
             filters: Non-empty list of filter dicts. Each dict has:
                 - ``field``: Flux identifier (e.g. "_measurement", "host").
-                - ``op``: one of ``==``, ``!=``, ``<``, ``<=``, ``>``, ``>=``,
-                  ``=~``, ``!~``.
-                - ``value``: string / int / float / bool. Strings are
-                  JSON-escaped automatically.
+                - ``op``: one of ``==``, ``!=``, ``<``, ``<=``, ``>``, ``>=``.
+                  Regex matching (``=~``, ``!~``) is not supported.
+                - ``value``: string / int / float / bool. Pass strings as plain
+                  text: they are rendered as Flux string literals, with any
+                  escaping done for you.
             range_start: RFC3339, Flux duration (e.g. ``-1h``), or ``now()``.
                 Defaults to ``-1h``.
             range_stop: same accepted forms. Defaults to ``now()``.

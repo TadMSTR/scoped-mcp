@@ -17,8 +17,12 @@ Config:
         name (str): service identifier used in tool calls.
         base_url (str): base URL for this service.
         credential_key (str, optional): credential key to inject as a Bearer token.
+            Needs an ``https://`` base_url: a service that sends a credential over
+            plain http is refused at startup.
 
 Required credentials: per service — keys named in allowed_services[*].credential_key.
+    Each one is resolved at startup from the manifest's credential source (env,
+    secrets file or Vault); a missing key stops the module with a CredentialError.
 """
 
 from __future__ import annotations
@@ -150,7 +154,35 @@ class _PinnedHostTransport(httpx.AsyncHTTPTransport):
 class HttpProxyModule(ToolModule):
     name: ClassVar[str] = "http_proxy"
     scoping = None
-    required_credentials: ClassVar[list[str]] = []  # dynamic per allowed_services
+    required_credentials: ClassVar[list[str]] = []  # dynamic: see credential_keys
+
+    @classmethod
+    def credential_keys(cls, config: dict[str, Any]) -> tuple[list[str], list[str]]:
+        """Every ``allowed_services[*].credential_key`` is a required credential.
+
+        The registry resolves them like any module's required keys (env, secrets
+        file or Vault), so a missing one is a CredentialError at startup rather
+        than a request sent without its Authorization header, and every value is
+        added to the by-value redaction set.
+        """
+        keys: list[str] = []
+        services = config.get("allowed_services") or []
+        if not isinstance(services, list):
+            raise ValueError("http_proxy 'allowed_services' must be a list")
+        for svc in services:
+            if not isinstance(svc, dict):
+                raise ValueError("each http_proxy 'allowed_services' entry must be a mapping")
+            key = svc.get("credential_key")
+            if key is None:
+                continue
+            if not isinstance(key, str) or not key:
+                raise ValueError(
+                    f"http_proxy service {svc.get('name')!r}: "
+                    "credential_key must be a non-empty string"
+                )
+            if key not in keys:
+                keys.append(key)
+        return keys, []
 
     def __init__(self, agent_ctx, credentials, config):
         super().__init__(agent_ctx, credentials, config)
@@ -164,6 +196,11 @@ class HttpProxyModule(ToolModule):
             base_url = svc["base_url"].rstrip("/")
             if _is_ssrf_target(base_url):
                 raise ValueError(f"Service '{name}' has a blocked base_url: {base_url}")
+            if svc.get("credential_key") and urlparse(base_url).scheme.lower() != "https":
+                raise ValueError(
+                    f"Service '{name}' has a credential_key, so its base_url must be "
+                    "https://: the bearer token would otherwise be sent in cleartext"
+                )
             self._services[name] = {
                 "base_url": base_url,
                 "credential_key": svc.get("credential_key"),
@@ -180,7 +217,10 @@ class HttpProxyModule(ToolModule):
     def _make_headers(self, service_cfg: dict[str, Any]) -> dict[str, str]:
         headers: dict[str, str] = {}
         cred_key = service_cfg.get("credential_key")
-        if cred_key and cred_key in self.credentials:
+        if cred_key:
+            # credential_keys() made it required, so the registry resolved it or refused
+            # to start the module. A KeyError here is a wiring bug, not a missing secret:
+            # failing loudly beats sending the request anonymously.
             headers["Authorization"] = f"Bearer {self.credentials[cred_key]}"
         return headers
 

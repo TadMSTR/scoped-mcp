@@ -156,6 +156,25 @@ collections a query's results came from.
 > `tool_denylist` to restrict which upstream tools are exposed. If no filter is set, all
 > upstream tools are registered regardless of the `mode:` value.
 
+### Limits and allowlists in the other built-in modules
+
+Since v1.28.0. Every limit has a default, so a manifest that loaded before still loads,
+with two exceptions in `http_proxy`: a `credential_key` its credential source doesn't hold
+now stops the module, and so does a `credential_key` on a service whose `base_url` isn't
+`https://`. A value of the wrong type, zero or below is refused at module startup.
+
+| Module | Key | Default | Meaning |
+|--------|-----|---------|---------|
+| `filesystem` | `max_file_bytes` | `10485760` (10 MiB) | Largest file `read_file` returns or `write_file` writes, in bytes on disk (written content is counted UTF-8 encoded). Both verbs act on regular files only: a FIFO, socket or device node is refused without being opened for a blocking read or write. There is no file-count or total-size quota. |
+| `sqlite` | `max_rows` | `1000` | Most rows `query` returns. |
+| `sqlite` | `max_result_bytes` | `10485760` (10 MiB) | Most row data `query` returns: UTF-8 text bytes, blob bytes and 8 per number. At most `1000000000`, SQLite's largest value. It also bounds any single value a query may build, at up to twice this (headroom for the record a sort builds from a row); a query that builds a bigger one fails. |
+| `sqlite` | `max_query_seconds` | `10` | Wall-clock limit on `query` and `execute` statements. A statement still running is aborted with an error, and a write is rolled back. A wait for another connection's lock is bounded separately, by the same number of seconds, and fails with `database is locked`. `list_tables` has no time limit. |
+| `http_proxy` | `allowed_services[*].credential_key` | — | Resolved at startup from the manifest's credential source, like a module's required credentials. A missing key stops the module, and so does a service whose `base_url` isn't `https://`. |
+| `grafana` | `allowed_datasources` | `[]` | Also bounds `create_alert_rule`: each query in a rule's `data` must name an allowed datasource or an expression (`__expr__`). With no allowlist, only expression-only rules are accepted. |
+
+`sqlite`'s `query` returns `{"rows": [...], "truncated": bool}`; `truncated` is true when a
+limit left rows out.
+
 ## content_limits
 
 ```yaml
