@@ -20,16 +20,20 @@ tests that pin wiring a code review found unpinned. From a code review of 1.25.0
   `passwords`, `api_keys` and names ending `_SECRETS`, `_TOKENS`, `_PASSWORDS` or
   `_API_KEYS`. They hide text, bytes, mappings and lists. A number or null under such a
   name is kept, since it is a count (`max_tokens`); a number under a singular secret name
-  is still hidden.
+  is still hidden. The HITL approver now shows a bool under such a name, as the audit
+  record already did, and hides every member of a list the name hides.
 - **More credential shapes are redacted inside free text** (a command line, an exception
   message, a header dump): fine-grained GitHub tokens (`github_pat_…`), Anthropic API keys
   (`sk-ant-…`), and the credential after `Authorization:` or `Proxy-Authorization:` whatever
-  its scheme (`Basic`, `token` or none), including JSON-escaped quotes. A scheme word with
-  nothing after it, and a variable reference (`Bearer $TOKEN`), are left alone.
+  its scheme (`Basic`, `token` or none), including JSON-escaped quotes. A word is read as
+  the scheme only when it is a known auth scheme; otherwise the first word goes, and so does
+  a second word on the same line, so a credential after an unknown scheme goes too. A
+  scheme word with nothing after it, and a variable reference (`Bearer $TOKEN`), are left
+  alone.
 - **`mcp_proxy` header names and values are validated.** A name must be a non-empty HTTP
   token; a value must be an ASCII string with no CR, LF, NUL or other control characters
-  and no leading or trailing whitespace (for example a `${VAR}` secret read with its
-  trailing newline). `scoped-mcp validate` and module startup refuse these, where they used
+  (a tab between words is allowed, as HTTP allows it) and no leading or trailing
+  whitespace (for example a `${VAR}` secret read with its trailing newline). `scoped-mcp validate` and module startup refuse these, where they used
   to fail later inside the HTTP client with an error that quoted the value. Messages name
   the header (when its name is a valid token), never its value. **A manifest that loaded
   before can be refused now.**

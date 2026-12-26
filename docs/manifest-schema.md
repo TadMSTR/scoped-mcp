@@ -67,7 +67,7 @@ modules:
 | `call_timeout` | float | unset | Seconds a proxied call may take, reconnect and retry included. Over it, the agent gets a tool error and, on stdio, the client is replaced on the next call (v1.23.0). Unset: no limit |
 | `max_binary_bytes` | int | manifest `content_limits.max_binary_bytes` | Per-module override of the binary block cap. `0` disables it for this module (v1.19.0) |
 | `env` | dict[str,str] | `{}` | Environment variables for a spawned stdio child. Ignored on HTTP transport (warns since v1.16.0). Extends the MCP SDK's conditionally-forwarded safe base rather than replacing it — a child inherits nothing else from scoped-mcp. |
-| `headers` | dict[str,str] | `{}` | Static HTTP headers sent to the upstream on every call (HTTP only). Each name must be an HTTP token, and each value an ASCII string with no control characters and no leading or trailing whitespace; `scoped-mcp validate` and startup refuse anything else (v1.27.0) |
+| `headers` | dict[str,str] | `{}` | Static HTTP headers sent to the upstream on every call (HTTP only). Each name must be an HTTP token, and each value an ASCII string with no control characters (other than a tab between words) and no leading or trailing whitespace; `scoped-mcp validate` and startup refuse anything else (v1.27.0) |
 | `forward_identity` | bool | `false` | HTTP only (v1.20.0). Adds `X-Forge-Run-Id`, `X-Forge-Task-Id` and `X-Forge-Session-Id` to every proxied call, so the upstream can attribute it. See [forward_identity](#forward_identity) |
 | `result_attributes` | list | — | Up to 8 extractors that count values from a tool's result onto the audit record and span (v1.20.0). See [result_attributes](#result_attributes) |
 

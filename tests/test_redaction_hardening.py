@@ -492,7 +492,7 @@ _HEADER_FAMILY_PLAIN = [
 
 @pytest.mark.parametrize("name", _HEADER_FAMILY_NAMES)
 def test_header_family_and_bare_credential_names_are_sensitive(name: str) -> None:
-    basic = "Basic dXNlcjpodW50ZXIyLXBsYWlu"
+    basic = "Basic " + _BASIC
     assert _key_looks_sensitive(name)
     assert _sanitize_value({name: basic}) == {name: "<redacted>"}
 
@@ -594,7 +594,7 @@ def _audit_args(args: dict[str, object]) -> object:
 def test_r1_names_are_redacted_in_the_audit_record_and_hitl_summary(name: str) -> None:
     from scoped_mcp.hitl import _build_arguments_summary
 
-    basic = "Basic dXNlcjpodW50ZXIyLXBsYWlu"
+    basic = "Basic " + _BASIC
     assert _key_looks_sensitive(name)
     assert _audit_args({name: basic}) == {name: "<redacted>"}
     assert _build_arguments_summary({name: basic}) == {name: "<redacted>"}
@@ -747,6 +747,66 @@ def test_r3_credential_ends_at_a_list_separator(sep: str) -> None:
     out = _redact_string(f"Authorization: Basic {_BASIC}{sep} next-field")
     assert _BASIC not in out
     assert out.endswith(f"{sep} next-field")
+
+
+# A scheme-less credential with more text after it on the line, or CRLF and the next header.
+# The scheme group used to take any word, so the credential was read as the scheme and the
+# next word was redacted instead (audit F-01).
+_SCHEMELESS = "Zq8w7e6r5t4y3u2i1o0p" + "AbCdEf"
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (f"Authorization: {_SCHEMELESS} failed", "Authorization: <redacted-authorization>"),
+        (
+            f"Authorization: {_SCHEMELESS}\r\nHost: h",
+            "Authorization: <redacted-authorization>\r\nHost: h",
+        ),
+        (
+            f"Authorization: {_SCHEMELESS}\nX-Next: v",
+            "Authorization: <redacted-authorization>\nX-Next: v",
+        ),
+        (
+            f"Authorization:\t{_SCHEMELESS} then more",
+            "Authorization:\t<redacted-authorization> more",
+        ),
+        (
+            f"Authorization: Basic {_SCHEMELESS}\r\nHost: h",
+            "Authorization: Basic <redacted-authorization>\r\nHost: h",
+        ),
+        (
+            f"Authorization: token {_SCHEMELESS} more",
+            "Authorization: token <redacted-authorization> more",
+        ),
+        # A scheme the list doesn't know: both runs go, so its credential does too.
+        (f"Authorization: SSWS {_SCHEMELESS}", "Authorization: <redacted-authorization>"),
+        ("Authorization: Basic\r\nHost: h", "Authorization: Basic\r\nHost: h"),
+    ],
+)
+def test_r3_schemeless_credential_followed_by_text_is_redacted(text: str, expected: str) -> None:
+    out = _redact_string(text)
+    assert _SCHEMELESS not in out
+    assert out == expected
+
+
+# Each guard in the value patterns decides an outcome on its own (audit F-02). A real
+# fine-grained PAT is `github_pat_<22>_<59>`: without `_` in the class the match stops at
+# the inner underscore and the secret tail stays. The same for an `sk-ant-` key with `_`.
+_PAT_TAIL = "Ab1Cd2Ef3Gh4Ij5Kl6Mn7Op8Qr9St0Uv1Wx2Yz3Ab4Cd5Ef6Gh7Ij8Kl9Mn"
+_ANT_TAIL = "Wx2Yz3Ab4Cd5Ef6Gh7Ij8Kl9Mn0Pq"
+
+
+@pytest.mark.parametrize(
+    ("text", "tail"),
+    [
+        ("push " + "github" + "_pat_" + "11ABCDEFG0123456789abc_" + _PAT_TAIL + " done", _PAT_TAIL),
+        ("key " + "sk-" + "ant-" + "api03-" + "Zx9Yw8Vu7Ts6Rq5Po4Nm_" + _ANT_TAIL, _ANT_TAIL),
+    ],
+)
+def test_r3_value_patterns_take_the_tail_after_an_inner_underscore(text: str, tail: str) -> None:
+    assert len(_PAT_TAIL) == 59
+    assert tail not in _redact_string(text)
 
 
 @pytest.mark.parametrize("value", [b"opaque-bytes-9f2c", ("opaque-" + "tuple9f2c",)])

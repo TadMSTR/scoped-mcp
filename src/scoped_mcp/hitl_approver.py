@@ -158,13 +158,15 @@ def _display_value(value: Any, key: str = "", under_secret: bool = False) -> Any
     however deep, unless its own key is in ``_PLAIN_MEMBER_KEYS`` and its value is a
     short, token-free string: ``auth: {"role": "admin", "basic": ...}`` shows the role and
     hides the rest, ``auth: {"scheme": "Basic <b64>"}`` hides the scheme's value, and
-    ``password: {"value": ...}`` hides the value. A list's members take the list's key.
+    ``password: {"value": ...}`` hides the value. A list's members take the list's key, and
+    a list the key hides passes that on: under a plural name a number is shown on its own
+    (a count) but hidden as a member of the list (``secrets: [482913]``).
     """
     sensitive = _key_hides_value(key, value)
     if isinstance(value, dict):
         return {k: _display_value(v, k, under_secret or sensitive) for k, v in value.items()}
     if isinstance(value, list):
-        return [_display_value(v, key, under_secret) for v in value]
+        return [_display_value(v, key, under_secret or sensitive) for v in value]
     if isinstance(value, bool):
         return value
     if sensitive or (under_secret and not _plain_member(key, value)):

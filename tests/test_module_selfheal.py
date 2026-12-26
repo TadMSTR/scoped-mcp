@@ -1142,6 +1142,9 @@ def test_self_heal_rewrites_the_health_file_after_recovery(
     health_path = tmp_path / "health.json"
     monkeypatch.setenv("SCOPED_MCP_HEALTH_FILE", str(health_path))
     state = {"attempts": 0}
+    # Recovery waits until the test has read the unhealthy snapshot: without this, a fast
+    # retry could rewrite the file first and fail the test on timing alone.
+    first_read = threading.Event()
 
     class _LateStarter(ToolModule):
         name = "late-starter"
@@ -1154,6 +1157,8 @@ def test_self_heal_rewrites_the_health_file_after_recovery(
             state["attempts"] += 1
             if state["attempts"] == 1:
                 raise ConnectionError("upstream not ready")
+            while not first_read.is_set():
+                await asyncio.sleep(0.01)
 
         @tool(mode="read")
         async def ping(self) -> str:
@@ -1169,6 +1174,7 @@ def test_self_heal_rewrites_the_health_file_after_recovery(
     with TestClient(server.http_app()) as client:
         first = json.loads(health_path.read_text())
         assert first["healthy"] is False, "the failed startup was not written: proves nothing"
+        first_read.set()
         deadline = time.monotonic() + _RECOVERY_TIMEOUT
         while time.monotonic() < deadline and client.get("/health").status_code != 200:
             time.sleep(0.05)

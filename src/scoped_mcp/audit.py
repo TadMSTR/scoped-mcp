@@ -256,20 +256,29 @@ _GH_PAT_RE = re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}+\b")
 _GH_FINE_PAT_RE = re.compile(r"github_pat_[A-Za-z0-9_]{20,}+")
 _ANTHROPIC_KEY_RE = re.compile(r"sk-ant-[A-Za-z0-9_-]{20,}+")
 # An Authorization (or Proxy-Authorization) header written into text: a curl command
-# line, a header dump in an exception. The credential after the optional scheme goes,
-# whatever the scheme (Basic, token, none). The key-name pass cannot see a header inside a
-# string. A scheme word with nothing after it (`Authorization: Basic`) is not taken for the
-# credential, nor is a shell or template variable reference (`$TOKEN`, `${{ secrets.X }}`),
-# which is most of what forge's audit logs hold here. A quote may be backslash-escaped (a
-# JSON header dump inside a string). `<`
-# ends the credential, so a value another pass already replaced
-# (`<redacted-bearer>`) is not matched again.
+# line, a header dump in an exception. The key-name pass cannot see a header inside a
+# string. A word after the colon is taken for the scheme only when it is a known auth
+# scheme followed by a space or tab: any word-shaped token would do, and a scheme-less
+# credential with more text after it (`Authorization: <token> failed`, or CRLF and the next
+# header) would stay while the next word went (audit F-01). Without a known scheme the
+# first run goes, and so does a second run on the same line, which may be the credential
+# after a scheme this list doesn't know (`SSWS <token>`): over-redaction by a word at
+# worst. A scheme word with nothing after it (`Authorization: Basic`) is not taken for the
+# credential, nor is a shell or template variable reference (`$TOKEN`,
+# `${{ secrets.X }}`), which is most of what forge's audit logs hold here. A quote may be
+# backslash-escaped (a JSON header dump inside a string). `<` ends the credential, so a
+# value another pass already replaced (`<redacted-bearer>`) is not matched again. No `\b`
+# after `authorization`: what may follow it (a quote, a backslash, space, `:` or `=`) is
+# never a word character, so a boundary there could not fail.
+_AUTH_SCHEMES = (
+    r"(?:basic|bearer|token|digest|negotiate|ntlm|oauth|hoba|mutual|vapid|dpop"
+    r"|aws4-hmac-sha256|scram-sha-1|scram-sha-256)"
+)
+_AUTH_CREDENTIAL = r"(?!\$)[^\s\"'\\,;<]++"
 _AUTH_HEADER_LINE_RE = re.compile(
-    r"(?i)(?P<pre>authorization\b(?:\\?+[\"'])?+\s*+[:=]\s*+(?:\\?+[\"'])?+"
-    r"(?:[A-Za-z][A-Za-z0-9-]*+\s++)?+)"
-    r"(?!(?:basic|bearer|token|digest|negotiate)(?![^\s\"'\\,;<]))"
-    r"(?!\$)"
-    r"[^\s\"'\\,;<]++"
+    r"(?i)(?P<pre>authorization(?:\\?+[\"'])?+\s*+[:=]\s*+(?:\\?+[\"'])?+)"
+    rf"(?:(?P<scheme>{_AUTH_SCHEMES}[ \t]++){_AUTH_CREDENTIAL}"
+    rf"|(?!{_AUTH_SCHEMES}(?![^\s\"'\\,;<])){_AUTH_CREDENTIAL}(?:[ \t]++{_AUTH_CREDENTIAL})?+)"
 )
 # Vault service tokens (new hvs./hvb./hvr. format and legacy s./b./r. format).
 # Modern SSTs use base64url, which contains _ and -; \b cannot terminate before _, so
@@ -499,7 +508,7 @@ def _redact_string(s: str) -> str:
     s = _redact_url_userinfo(s)
     s = _JWT_RE.sub(r"\g<pre><redacted-jwt>", s)
     s = _BEARER_RE.sub("<redacted-bearer>", s)
-    s = _AUTH_HEADER_LINE_RE.sub(r"\g<pre><redacted-authorization>", s)
+    s = _AUTH_HEADER_LINE_RE.sub(r"\g<pre>\g<scheme><redacted-authorization>", s)
     s = _GH_PAT_RE.sub("<redacted-gh-token>", s)
     s = _GH_FINE_PAT_RE.sub("<redacted-gh-token>", s)
     s = _ANTHROPIC_KEY_RE.sub("<redacted-anthropic-key>", s)
