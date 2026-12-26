@@ -48,12 +48,10 @@ def _public_dns(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
 
-    import scoped_mcp.modules.http_proxy as _hp
-
     async def _no_pin(host: str) -> str | None:
         return None
 
-    monkeypatch.setattr(_hp, "_resolve_and_check", _no_pin)
+    monkeypatch.setattr("scoped_mcp.modules.http_proxy._resolve_and_check", _no_pin)
 
 
 def _manifest(credentials: dict[str, Any], config: dict[str, Any] = _CONFIG) -> Manifest:

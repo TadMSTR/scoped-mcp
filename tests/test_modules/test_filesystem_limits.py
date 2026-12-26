@@ -49,7 +49,7 @@ def _unblock_later(fifo: Path, *, for_reader: bool) -> threading.Thread:
         try:
             os.close(_REAL_OPEN(fifo, flags))
         except OSError:
-            pass
+            pass  # the module already refused and closed its end: nothing to unblock
 
     t = threading.Thread(target=run, daemon=True)
     t.start()

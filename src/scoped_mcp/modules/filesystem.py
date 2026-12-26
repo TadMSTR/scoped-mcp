@@ -86,7 +86,8 @@ class FilesystemModule(ToolModule):
         reader. Both name the server-side path in their text, so neither is re-raised.
         """
         try:
-            return os.open(absolute, flags, 0o666)
+            # 0o644: what write_text produced under the usual 022 umask, stated outright.
+            return os.open(absolute, flags, 0o644)
         except OSError as exc:
             if exc.errno in (errno.ELOOP, errno.ENXIO):
                 raise ValueError(f"Not a regular file: {path}") from None
