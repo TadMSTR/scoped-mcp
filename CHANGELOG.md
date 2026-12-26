@@ -14,7 +14,9 @@ code review of the modules and of 1.27.0.
 ### Changed
 - **`http_proxy` resolves each service's `credential_key` at startup.** The key is read
   from the manifest's credential source (env, secrets file or Vault) like any required
-  credential, and its value joins the by-value redaction set. Before, the key was never
+  credential, and its value joins the by-value redaction set (except the values that set
+  skips everywhere: short ones, digit-only ones and bare URL origins; see
+  `docs/module-authoring.md`). Before, the key was never
   loaded, so requests went out without their `Authorization` header. **A manifest whose
   key is not set now fails that module at startup** with a `CredentialError` naming the key,
   and **so does a `credential_key` on a service whose `base_url` isn't `https://`**, so the

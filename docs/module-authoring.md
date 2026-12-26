@@ -136,13 +136,19 @@ exactly those keys, from the same source, before `__init__` runs, so a missing r
 stops the module at startup. Every resolved value joins the by-value redaction set, except
 the values that set skips everywhere: short ones, digit-only ones and bare URL origins. A
 sketch, for a module whose config lists services that each may name a key (`http_proxy`'s
-own version also type-checks each entry and drops duplicates):
+own version also drops duplicates):
 
 ```python
 @classmethod
 def credential_keys(cls, config):
     services = config.get("allowed_services", [])
-    keys = [s["credential_key"] for s in services if s.get("credential_key")]
+    if not isinstance(services, list):
+        return [], []
+    keys = [
+        s["credential_key"]
+        for s in services
+        if isinstance(s, dict) and isinstance(s.get("credential_key"), str) and s["credential_key"]
+    ]
     return keys, []
 ```
 
