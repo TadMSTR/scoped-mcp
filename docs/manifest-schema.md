@@ -218,7 +218,8 @@ Since v1.29.0 every value is read as the text written, with no YAML typing: `012
 `0x1F`, `yes` and `true` reach the module as those strings, and an explicit tag such as
 `!!int` is ignored. An empty or null value (`KEY:`, `KEY: ~`, `KEY: null`) counts as
 missing, so a required key left blank is refused at startup; write `KEY: "null"` for the
-literal string. A file that does not parse is reported by error class and position only.
+literal string. YAML merge keys (`<<: *anchor`) are not supported: a file with one is
+refused at startup. A file that does not parse is reported by error class and position only.
 
 ## Vault credential source
 
@@ -488,7 +489,8 @@ audit log's: passwords, tokens, secrets, credentials, authorization, cookies, `a
 `authtoken` included). Identifiers the audit log hides, such as `public_key`, `object_key`,
 `session`, `accessor`, `lease_id` and `role_id`, are shown. A key-material name
 (`ssh_key`, `deploy_key`, `signing_key`, …) is shown only when its value is a public key,
-and a PEM private-key block is hidden under any name. The approver reads the answer from `/dev/tty`, and refuses to run without a terminal.
+and under any name the encoded body of a PEM or PGP private-key block is hidden, with its
+BEGIN and END lines and the text around it shown. The approver reads the answer from `/dev/tty`, and refuses to run without a terminal.
 Its configuration — `~/.config/scoped-mcp/approver.yml` of the running account, resolved
 from the password database rather than `$HOME` — holds `state_url` and `private_key_path`.
 Both that file and the key must be accessible to their owner only (`0400`/`0600`), checked
