@@ -1303,6 +1303,17 @@ def test_approver_shows_a_command_that_carries_private_key_markers(command: str)
     assert "<hidden: " not in out
 
 
+@pytest.mark.parametrize("closed", [False, True])
+def test_approver_private_key_scan_is_linear_in_the_markers(closed: bool) -> None:
+    # 40 000 markers: one scan to the end of the value per marker would take minutes.
+    marker = _armour("BEGIN") + "\n" + (_armour("END") + "\n" if closed else "")
+    value = marker * 40_000
+    start = time.monotonic()
+    out = _render_args({"content": value})
+    assert time.monotonic() - start < 5.0
+    assert "<hidden: " not in out
+
+
 def test_approver_key_material_dict_hides_members() -> None:
     out = _render_args({"ssh_key": {"type": "ed25519", "material": "km-in-clear-18"}})
     assert '"type": "ed25519"' in out

@@ -301,19 +301,29 @@ def _encoded_body_span(text: str, start: int, end: int, pgp: bool) -> tuple[int,
 def _private_key_spans(text: str) -> list[tuple[int, int]]:
     """The encoded bodies of the private-key blocks in ``text``, in order.
 
-    A block with no END line (a truncated paste) runs to the end of the text, and is a
-    key body only if all of that text is one.
+    A body ends at the next ``-----``, which no base64 line contains: there the block's END
+    line must start, or it is not a key. A block with no ``-----`` after its BEGIN line (a
+    truncated paste) runs to the end of the text, and is a key body only if all of that text
+    is one. Each body is read once, so the scan is linear in the text: the agent writes it,
+    and a rescan per marker would make many markers quadratic on the operator's terminal.
     """
     spans: list[tuple[int, int]] = []
     pos = 0
     while (m := _PRIVATE_KEY_BEGIN_RE.search(text, pos)) is not None:
         end_line = "-----END " + m.group(0)[len("-----BEGIN ") :]
-        end = text.find(end_line, m.end())
-        stop = len(text) if end == -1 else end
-        span = _encoded_body_span(text, m.end(), stop, pgp=m.group(1) is not None)
-        if span is not None:
-            spans.append(span)
-        pos = m.end() if span is None else (stop if end == -1 else end + len(end_line))
+        stop = text.find("-----", m.end())
+        if stop == -1:
+            span = _encoded_body_span(text, m.end(), len(text), pgp=m.group(1) is not None)
+            if span is not None:
+                spans.append(span)
+            break
+        if text.startswith(end_line, stop):
+            span = _encoded_body_span(text, m.end(), stop, pgp=m.group(1) is not None)
+            if span is not None:
+                spans.append(span)
+                pos = stop + len(end_line)
+                continue
+        pos = stop
     return spans
 
 
