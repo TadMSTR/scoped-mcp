@@ -1069,3 +1069,83 @@ def test_render_shows_a_non_secret_member_outside_any_secret_key() -> None:
 def test_render_still_hides_a_scalar_under_a_new_secret_looking_key() -> None:
     out = _render_args({"auth": "Basic dXNlcjpwYXNz", "credentials": "plain-credential"})
     assert "dXNlcjpwYXNz" not in out and "plain-credential" not in out
+
+
+# ── the approver hides credentials only (2280a4f2319db890) ────────────────────
+# The audit predicate hides any *_KEY name and Vault identifiers such as `session` and
+# `accessor`; over-hiding is cheap in a log. On the signing display it hid what the
+# operator signs: whose public key, which object, which session. The approver has its
+# own rule: credential names are hidden, key-material names are hidden unless the value
+# is a public key, and everything else is shown. The audit log keeps its wider rule.
+
+_PUBKEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl ted@x"
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("public_key", _PUBKEY),
+        ("publicKey", _PUBKEY),
+        ("public_key", "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA\n-----END PUBLIC KEY-----"),
+        ("ssh_key", _PUBKEY),
+        ("deploy_key", "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQ deploy@ci"),
+        ("object_key", "backups/2026/12/forge.tar.zst"),
+        ("cache_key", "user:42:profile"),
+        ("session", "prod-db"),
+        ("accessor", "hmac-accessor-7f3a9c"),
+        ("lease_id", "database/creds/ro/abc123"),
+        ("role_id", "role-id-0b1c2d"),
+    ],
+)
+def test_approver_shows_identifiers_the_audit_log_hides(key: str, value: str) -> None:
+    from scoped_mcp.audit import _sanitize_value
+
+    out = _render_args({key: value})
+    assert json.dumps(value) in out, out
+    assert "<hidden: " not in out
+    # The audit log is unchanged: it still hides these names.
+    assert _sanitize_value({key: value}, "") == {key: "<redacted>"}
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("password", "hunter2-in-clear"),
+        ("api_key", "ak-in-clear-1"),
+        ("apiKey", "ak-in-clear-2"),
+        ("authtoken", "ngrok-in-clear-3"),
+        ("clientsecret", "cs-in-clear-4"),
+        ("private_key", "pk-in-clear-5"),
+        ("privateKey", "pk-in-clear-6"),
+        ("secret_key", "sk-in-clear-7"),
+        ("aws_secret_access_key", "sak-in-clear-8"),
+        ("secret_id", "sid-in-clear-9"),
+        ("Proxy-Authorization", "Basic dXNlcjpwdy1pbi1jbGVhcg=="),
+        ("cookie", "sid-cookie-in-clear-10"),
+        ("bearer", "bearer-in-clear-11"),
+        ("auth", "auth-in-clear-12"),
+        # Key-material names show a public key only.
+        ("ssh_key", "AAAA-not-a-public-key-13"),
+        ("signing_key", "c2lnbmluZy1rZXktMTQ="),
+        ("deploy_key", "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjE15\n"),
+        # A private key block is hidden under any name.
+        (
+            "content",
+            "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEI16\n-----END PRIVATE KEY-----",
+        ),
+        ("public_key", "ssh-ed25519 AAAA\n-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA17\n"),
+    ],
+)
+def test_approver_hides_credentials(key: str, value: str) -> None:
+    out = _render_args({key: value})
+    assert json.dumps(value) not in out, out
+    for line in value.splitlines():
+        if "in-clear" in line or len(line) > 12:
+            assert json.dumps(line)[1:-1] not in out, line
+    assert "<hidden: " in out
+
+
+def test_approver_key_material_dict_hides_members() -> None:
+    out = _render_args({"ssh_key": {"type": "ed25519", "material": "km-in-clear-18"}})
+    assert '"type": "ed25519"' in out
+    assert "km-in-clear-18" not in out

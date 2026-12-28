@@ -862,3 +862,77 @@ def test_r3_value_patterns_take_the_tail_after_an_inner_underscore(text: str, ta
 @pytest.mark.parametrize("value", [b"opaque-bytes-9f2c", ("opaque-" + "tuple9f2c",)])
 def test_r1_plural_names_hide_bytes_and_tuples(value: object) -> None:
     assert _audit_args({"secrets": value}) == {"secrets": "<redacted>"}
+
+
+# ── glued lowercase credential names (#1759 (id 1842), 7dc78a3d277c7970) ───────────
+# With no case boundary or separator, `authtoken` normalises to AUTHTOKEN, which no
+# underscore suffix matches. The glued rule now covers TOKEN, SECRET and the key forms
+# that are always a credential (APIKEY, SECRETKEY, PRIVATEKEY, ACCESSKEY). Bare KEY stays
+# out (keyboard, monkey, hotkey). `authtoken` is ngrok's real config key.
+#
+#   name             plain (no split)      rule
+#   authtoken        AUTHTOKEN             glued TOKEN
+#   accesstoken      ACCESSTOKEN           glued TOKEN
+#   apitoken         APITOKEN              glued TOKEN
+#   clientsecret     CLIENTSECRET          glued SECRET
+#   secretkey        SECRETKEY             glued SECRETKEY
+#   privatekey       PRIVATEKEY            glued PRIVATEKEY
+#   accesskey        ACCESSKEY             glued ACCESSKEY
+#   apikey           APIKEY                exact apikey (unchanged)
+
+_GLUED_LOWER = [
+    "authtoken",
+    "accesstoken",
+    "apitoken",
+    "clientsecret",
+    "secretkey",
+    "privatekey",
+    "accesskey",
+]
+
+
+def _glued_spellings() -> list[str]:
+    out: list[str] = []
+    for name in _GLUED_LOWER:
+        out += [name, name.upper(), f"ngrok_{name}", f"NGROK_{name.upper()}"]
+    return out
+
+
+@pytest.mark.parametrize("name", _glued_spellings())
+def test_glued_credential_names_match(name: str) -> None:
+    assert _key_looks_sensitive(name)
+    assert _sanitize_value({name: "plainvalue123"}) == {name: "<redacted>"}
+
+
+def test_glued_token_env_value_is_redacted_by_value() -> None:
+    configure_value_redaction(environ={"NGROK_AUTHTOKEN": "shapeless-value-88"})
+    assert (
+        _redact_string("got shapeless-value-88 back") == "got <redacted-value:NGROK_AUTHTOKEN> back"
+    )
+
+
+@pytest.mark.parametrize(
+    "name", ["tokenizer", "tokens_used", "secretary", "keyboard", "monkey", "hotkey", "keys"]
+)
+def test_glued_rule_leaves_near_misses_plain(name: str) -> None:
+    assert not _key_looks_sensitive(name)
+
+
+# e04b81a4fb0900c1: the acronym-boundary alternative of _CAMEL_BREAK_RE is the only rule
+# that splits an acronym from a capitalised word after it. These names match only through
+# that split (to an underscore suffix the glued rule does not have), so dropping the
+# alternative fails them.
+@pytest.mark.parametrize(
+    ("name", "normalised"),
+    [
+        ("AWSKey", "AWS_KEY"),
+        ("HTTPCookie", "HTTP_COOKIE"),
+        ("DBPass", "DB_PASS"),
+        ("HTTPAuth", "HTTP_AUTH"),
+    ],
+)
+def test_acronym_boundary_split_alone_makes_the_name_sensitive(name: str, normalised: str) -> None:
+    from scoped_mcp.audit import _normalise_key
+
+    assert _normalise_key(name) == normalised
+    assert _key_looks_sensitive(name)
