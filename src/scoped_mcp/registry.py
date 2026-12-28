@@ -245,8 +245,8 @@ def _health_error(exc: BaseException, agent_id: str) -> str:
     env vars, the manifest's ${VAR} values, Vault values, every credential handed to a
     module; except values under 12 characters, digit-only values and bare URL origins); URL
     userinfo; and URL query strings. A secret in none of those, and not matched by a filter
-    pattern, is not caught. The ops log keeps the unscreened form;
-    the health file and alerts keep only the type.
+    pattern, is not caught. The ops log's ``module_startup_failed`` line records this
+    screened form too; the health file and alerts keep only the type.
     """
     name = type(exc).__name__
     try:
@@ -275,7 +275,7 @@ def _redact_module_errors(module_health: dict) -> dict:
     message already screened for the agent by ``_health_error``. Screening is not
     removal: it can still embed upstream text the filter let through. Anything written
     to a file or pushed to an alert gets the type half only; the screened string goes to
-    the authenticated status tool, and the unscreened one only to the ops log.
+    the authenticated status tool and the ops log.
 
     Entries without an ``error`` pass through unchanged, so a ``running`` module
     is untouched.
@@ -574,12 +574,9 @@ def _make_module_lifespan(
             startup_failed: list[str] = []
             for (manifest_name, mod), result in zip(module_instances, results, strict=False):
                 if isinstance(result, BaseException):
-                    err = f"{type(result).__name__}: {result}"
+                    err = _health_error(result, agent_id)
                     ops.error("module_startup_failed", module=manifest_name, error=err)
-                    module_health[manifest_name] = {
-                        "status": "failed_startup",
-                        "error": _health_error(result, agent_id),
-                    }
+                    module_health[manifest_name] = {"status": "failed_startup", "error": err}
                     startup_failed.append(manifest_name)
                     await _drop_failed_instance(manifest_name, mod)
                 else:
@@ -667,7 +664,9 @@ def _make_module_lifespan(
                 try:
                     await mod.shutdown()
                 except Exception as exc:
-                    ops.error("module_shutdown_error", module=manifest_name, error=str(exc))
+                    ops.error(
+                        "module_shutdown_error", module=manifest_name, error=type(exc).__name__
+                    )
             if vault_source is not None:
                 await vault_source.close()
 
@@ -1494,10 +1493,30 @@ def build_server(
         if child is None:
             return
         module_cfg = manifest.modules[module_name]
-        for name in startup_tool_names.get(module_name, []):
-            with contextlib.suppress(Exception):
+        names = startup_tool_names.get(module_name, [])
+        removed = 0
+        failure: str | None = None
+        for name in names:
+            try:
                 child.local_provider.remove_tool(name)
-        ops.info("module_tools_unregistered", module=module_name, mode=module_cfg.mode)
+            except KeyError:
+                continue  # already absent
+            except Exception as exc:  # a FastMCP API change: say so, don't report success
+                failure = failure or type(exc).__name__
+                continue
+            removed += 1
+        if failure is not None:
+            ops.error(
+                "module_unregister_failed",
+                module=module_name,
+                error=failure,
+                tools=len(names),
+                removed=removed,
+            )
+            return
+        ops.info(
+            "module_tools_unregistered", module=module_name, mode=module_cfg.mode, removed=removed
+        )
 
     # Create the parent server with the module lifespan.
     # auth (a FastMCP TokenVerifier / AuthProvider) is set only for the HTTP transport —

@@ -10,11 +10,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import time
 from typing import Any, ClassVar
 from unittest.mock import patch
 
 import pytest
+import structlog
 from fastmcp import Client
 from fastmcp.exceptions import ToolError
 
@@ -511,11 +513,16 @@ class _SpawningModule(_WiringModule):
     name = "spawning"
     startup_ok: ClassVar[bool] = False
     live: ClassVar[set[int]] = set()
-    shutdowns: ClassVar[int] = 0
+    # Every instance built and every shutdown() call, by instance: the healer may retry
+    # (and shut down a failed attempt) before startup_ok flips, so a global count isn't
+    # fixed (CR-04).
+    instances: ClassVar[list[Any]] = []
+    shut: ClassVar[list[Any]] = []
 
     def __init__(self, agent_ctx: Any, credentials: dict, config: dict) -> None:
         super().__init__(agent_ctx, credentials, config)
         self._upstream: int | None = None
+        type(self).instances.append(self)
 
     def _spawn(self) -> None:
         if self._upstream is None:
@@ -531,7 +538,7 @@ class _SpawningModule(_WiringModule):
             raise ConnectionResetError("upstream exited during initialize")
 
     async def shutdown(self) -> None:
-        type(self).shutdowns += 1
+        type(self).shut.append(self)
         if self._upstream is not None:
             type(self).live.discard(self._upstream)
             self._upstream = None
@@ -546,7 +553,8 @@ class _SpawningModule(_WiringModule):
 def spawning(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(_SpawningModule, "startup_ok", False)
     monkeypatch.setattr(_SpawningModule, "live", set())
-    monkeypatch.setattr(_SpawningModule, "shutdowns", 0)
+    monkeypatch.setattr(_SpawningModule, "instances", [])
+    monkeypatch.setattr(_SpawningModule, "shut", [])
 
 
 def test_failed_startup_module_leaves_one_upstream_after_a_call_and_a_heal(
@@ -568,7 +576,8 @@ def test_failed_startup_module_leaves_one_upstream_after_a_call_and_a_heal(
 
     with TestClient(server.http_app()) as client:
         assert client.get("/health").status_code != 200
-        shutdowns_after_startup = _SpawningModule.shutdowns
+        first = _SpawningModule.instances[0]
+        shut_after_startup = list(_SpawningModule.shut)
         names_while_failed = {t.name for t in client.portal.call(server.list_tools)}
         # An agent call while the module is failed (FastMCP answers an unknown tool).
         with contextlib.suppress(Exception):
@@ -584,9 +593,80 @@ def test_failed_startup_module_leaves_one_upstream_after_a_call_and_a_heal(
         assert len(_SpawningModule.live) == 1, "a failed instance kept an upstream alive"
 
         # The failed instance was shut down at once, and its tool was gone until the heal.
-        assert shutdowns_after_startup == 1
+        assert any(m is first for m in shut_after_startup)
         assert "up_call" not in names_while_failed
 
-    # Process exit shuts the recovered instance down; the failed one is not shut twice.
+    # Process exit shuts the recovered instance down; no instance is shut twice, and
+    # every one the startup or the healer built was shut.
     assert _SpawningModule.live == set()
-    assert _SpawningModule.shutdowns == 2
+    shut_ids = [id(m) for m in _SpawningModule.shut]
+    assert len(shut_ids) == len(set(shut_ids)), "an instance was shut down twice"
+    assert set(shut_ids) == {id(m) for m in _SpawningModule.instances}
+
+
+# ── an unregister that fails is logged as a failure (F-03) ──────────────────────
+# Only KeyError (a tool already absent) is expected from remove_tool. Anything else (a
+# FastMCP API change) used to be suppressed, and module_tools_unregistered logged anyway.
+
+
+def _failed_startup_logs(
+    agent_ctx: AgentContext, module_cls: type, remove_tool_error: Exception | None = None
+) -> list:
+    manifest = Manifest.model_validate(
+        {
+            "agent_type": "research",
+            "modules": {"up": {"type": module_cls.name, "mode": "read", "config": {}}},
+        }
+    )
+    with patch(
+        "scoped_mcp.registry._discover_module_classes",
+        return_value=({module_cls.name: module_cls}, {}),
+    ):
+        server = build_server(agent_ctx, manifest, transport="http")
+    from starlette.testclient import TestClient
+
+    with structlog.testing.capture_logs() as logs, contextlib.ExitStack() as stack:
+        if remove_tool_error is not None:
+            stack.enter_context(
+                patch(
+                    "fastmcp.server.providers.local_provider.LocalProvider.remove_tool",
+                    side_effect=remove_tool_error,
+                )
+            )
+        with TestClient(server.http_app()) as client:
+            assert client.get("/health").status_code != 200
+    return logs
+
+
+def test_unregister_failure_is_logged_not_reported_as_success(
+    agent_ctx: AgentContext, spawning: None
+) -> None:
+    logs = _failed_startup_logs(agent_ctx, _SpawningModule, TypeError("api changed"))
+    events = [e["event"] for e in logs]
+    assert "module_tools_unregistered" not in events
+    failed = [e for e in logs if e["event"] == "module_unregister_failed"]
+    assert failed and failed[0]["error"] == "TypeError" and failed[0]["removed"] == 0
+
+
+def test_unregister_counts_the_tools_removed(agent_ctx: AgentContext, spawning: None) -> None:
+    logs = _failed_startup_logs(agent_ctx, _SpawningModule)
+    done = [e for e in logs if e["event"] == "module_tools_unregistered"]
+    assert done and done[0]["removed"] >= 1
+    assert not [e for e in logs if e["event"] == "module_unregister_failed"]
+
+
+# ── module_startup_failed logs the screened error (F-06) ────────────────────────
+
+
+class _QuotingModule(_SpawningModule):
+    name = "quoting"
+
+    async def startup(self) -> None:
+        raise RuntimeError("upstream refused https://upstream.example/init?token=qs-leak-4471")
+
+
+def test_startup_failure_log_is_screened(agent_ctx: AgentContext, spawning: None) -> None:
+    logs = _failed_startup_logs(agent_ctx, _QuotingModule)
+    failed = [e for e in logs if e["event"] == "module_startup_failed"]
+    assert failed and failed[0]["error"].startswith("RuntimeError: ")
+    assert "qs-leak-4471" not in json.dumps(logs, default=str)
