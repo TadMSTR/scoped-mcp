@@ -1134,12 +1134,19 @@ def test_approver_shows_identifiers_the_audit_log_hides(key: str, value: str) ->
         ("ssh_key", "AAAA-not-a-public-key-13"),
         ("signing_key", "c2lnbmluZy1rZXktMTQ="),
         ("deploy_key", _armour("BEGIN OPENSSH") + "\nb3BlbnNzaC1rZXktdjE15\n"),
-        # A private key block is hidden under any name.
-        (
-            "content",
-            _armour("BEGIN") + "\nMC4CAQAwBQYDK2VwBCIEI16\n" + _armour("END"),
-        ),
-        ("public_key", "ssh-ed25519 AAAA\n" + _armour("BEGIN OPENSSH") + "\nAAAA17\n"),
+        # A bare access_key is a credential, as in the audit log (CR-02).
+        ("access_key", "ak-in-clear-19"),
+        ("ACCESS_KEY", "ak-in-clear-20"),
+        # Odd casing that the camelCase split breaks up (SSH_KE_Y) (CR-03).
+        ("ssh_KeY", "km-in-clear-21"),
+        ("tls_KeY", "km-in-clear-22"),
+        # One row per list entry that only that entry decides (F-05).
+        ("ngrokapikey", "ak-in-clear-23"),
+        ("db_pwd", "pw-in-clear-24"),
+        ("db_pass", "pw-in-clear-25"),
+        ("gpg_passphrase", "pp-in-clear-26"),
+        ("session_cookies", "ck-in-clear-27"),
+        ("proxy_auth_header", "ah-in-clear-28"),
     ],
 )
 def test_approver_hides_credentials(key: str, value: str) -> None:
@@ -1149,6 +1156,151 @@ def test_approver_hides_credentials(key: str, value: str) -> None:
         if "in-clear" in line or len(line) > 12:
             assert json.dumps(line)[1:-1] not in out, line
     assert "<hidden: " in out
+
+
+# Each key-material entry, separated and glued, decides its own row (F-04, F-05).
+@pytest.mark.parametrize(
+    "key",
+    [
+        "user_ssh_key",
+        "user_deploy_key",
+        "user_host_key",
+        "user_signing_key",
+        "user_encryption_key",
+        "user_master_key",
+        "user_hmac_key",
+        "user_session_key",
+        "user_client_key",
+        "user_tls_key",
+        "user_ssl_key",
+        "user_jwt_key",
+        "user_gpg_key",
+        "user_pgp_key",
+        "sshkey",
+        "deploykey",
+        "hostkey",
+        "signingkey",
+        "encryptionkey",
+        "masterkey",
+        "hmackey",
+        "sessionkey",
+        "clientkey",
+        "tlskey",
+        "sslkey",
+        "jwtkey",
+        "gpgkey",
+        "pgpkey",
+    ],
+)
+def test_approver_hides_key_material_unless_public(key: str) -> None:
+    out = _render_args({key: "raw-key-material-in-clear"})
+    assert "raw-key-material-in-clear" not in out and "<hidden: " in out
+    assert json.dumps(_PUBKEY) in _render_args({key: _PUBKEY})
+
+
+# ── a private-key block hides its encoded body only (F-01) ───────────────────────
+# A marker anywhere in a value used to hide the whole value under any name, so an agent
+# could keep a command off the signing screen by adding the marker text to it. Now only a
+# block's encoded body is hidden, and only when it is one: base64 lines with no space,
+# every line but the last at least 60 characters, 44 or more in all, decodable.
+
+
+def _private_pem(fmt: str) -> str:
+    if fmt == "ec-encrypted":
+        return (
+            ec.generate_private_key(ec.SECP256R1())
+            .private_bytes(
+                serialization.Encoding.PEM,
+                serialization.PrivateFormat.TraditionalOpenSSL,
+                serialization.BestAvailableEncryption(b"pw"),
+            )
+            .decode()
+        )
+    if fmt == "pgp":
+        import base64 as b64
+        import textwrap
+
+        body = b64.b64encode(os.urandom(300)).decode()
+        return (
+            _armour("BEGIN PGP").replace("KEY-----", "KEY BLOCK-----")
+            + "\nVersion: test\n\n"
+            + "\n".join(textwrap.wrap(body, 64))
+            + "\n=AbCd\n"
+            + _armour("END PGP").replace("KEY-----", "KEY BLOCK-----")
+            + "\n"
+        )
+    private_format = {
+        "pkcs8": serialization.PrivateFormat.PKCS8,
+        "openssh": serialization.PrivateFormat.OpenSSH,
+    }[fmt]
+    return (
+        Ed25519PrivateKey.generate()
+        .private_bytes(serialization.Encoding.PEM, private_format, serialization.NoEncryption())
+        .decode()
+    )
+
+
+def _body_lines(pem: str) -> list[str]:
+    return [
+        line
+        for line in pem.splitlines()
+        if line and not line.startswith("-----") and ":" not in line and not line.startswith("=")
+    ]
+
+
+@pytest.mark.parametrize("fmt", ["pkcs8", "openssh", "ec-encrypted", "pgp"])
+@pytest.mark.parametrize("key", ["content", "public_key", "note"])
+def test_approver_hides_a_private_key_body_and_shows_the_rest(fmt: str, key: str) -> None:
+    pem = _private_pem(fmt)
+    out = _render_args({key: "before the block\n" + pem + "after the block"})
+    for line in _body_lines(pem):
+        assert line not in out, line
+    assert "before the block" in out and "after the block" in out
+    for line in pem.splitlines():
+        if line.startswith("-----") or ":" in line:
+            assert line in out, line  # BEGIN, END and armour headers are shown
+    assert out.count("<hidden: ") == 1
+
+
+@pytest.mark.parametrize("fmt", ["pkcs8", "openssh"])
+def test_approver_hides_a_private_key_body_written_with_escaped_newlines(fmt: str) -> None:
+    pem = _private_pem(fmt)
+    out = _render_args({"env_line": "KEY=" + pem.replace("\n", "\\n")})
+    for line in _body_lines(pem):
+        assert line not in out, line
+    assert "<hidden: " in out
+
+
+def test_approver_hides_a_truncated_private_key_body() -> None:
+    pem = _private_pem("openssh")
+    truncated = pem.split("-----END")[0]
+    out = _render_args({"content": truncated})
+    for line in _body_lines(pem):
+        assert line not in out, line
+    assert "<hidden: " in out
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "rm -rf /tmp/x # " + _armour("BEGIN"),
+        "rm -rf /tmp/x\n" + _armour("END"),
+        _armour("BEGIN") + "\nrm -rf /tmp/x\n" + _armour("END"),
+        _armour("BEGIN") + "\nrm -rf /tmp/x",
+        _armour("BEGIN") + "\nreboot\n" + "A" * 64 + "\n" + _armour("END"),
+        _armour("BEGIN") + "\nreboot\n",
+        _armour("BEGIN") + "\nNote: rm -rf /tmp/x\n" + _armour("END"),
+        _armour("BEGIN") + "\n" + "A" * 40 + "\n" + _armour("END"),
+        # Decodable (68 characters), but a short line before the last: the line rule alone.
+        _armour("BEGIN") + "\nreboot\n" + "A" * 62 + "\n" + _armour("END"),
+        # One line, long enough, base64 characters, not decodable: the decode rule alone.
+        _armour("BEGIN") + "\n" + "A" * 45 + "\n" + _armour("END"),
+    ],
+)
+def test_approver_shows_a_command_that_carries_private_key_markers(command: str) -> None:
+    out = _render_args({"command": command})
+    assert json.dumps(command) in out, out
+    assert "<hidden: " not in out
 
 
 def test_approver_key_material_dict_hides_members() -> None:

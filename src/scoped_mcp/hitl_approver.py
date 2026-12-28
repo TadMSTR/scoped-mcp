@@ -21,8 +21,9 @@ What it does on approve:
    scalar values under credential names replaced by their length and a digest prefix
    (``_approver_hides_value``, narrower than the audit log's list: identifiers such as
    ``public_key``, ``object_key`` and ``session`` are shown, a key-material name such as
-   ``ssh_key`` only when its value is a public key, and a PEM private key is hidden under
-   any name; hidden, but still distinguishable; a dict or list under such a key is shown member
+   ``ssh_key`` only when its value is a public key, and under any name the encoded body of
+   a PEM private-key block, with its BEGIN and END lines and the text around it shown;
+   hidden, but still distinguishable; a dict or list under such a key is shown member
    by member, and every scalar below it is hidden too unless its own key is a
    plain one such as ``role`` and its value a short string with no space or colon),
    and every control or non-ASCII character
@@ -47,6 +48,8 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
+import binascii
 import hashlib
 import json
 import os
@@ -59,6 +62,7 @@ from typing import Any
 import yaml
 
 from .audit import (
+    _GLUED_KEY_MATERIAL_SUFFIXES,
     _GLUED_SENSITIVE_SUFFIXES,
     _KEY_SEPARATOR_RE,
     _key_names_collection,
@@ -142,10 +146,13 @@ def _fingerprint(value: Any) -> str:
 #                       authorization, cookies, bearer and auth values, API, private,
 #                       secret and access keys, Vault secret_id, and the glued forms
 #   key-material names  hidden unless the value is a public key: ssh_key, deploy_key,
-#                       signing_key and the like hold either half of a key pair
+#                       signing_key, the glued sshkey and the like hold either half
+#                       of a key pair
 #   everything else     shown: public_key, object_key, cache_key, session, accessor, ...
 #
-# A PEM private-key block is hidden under any name.
+# Under any name, the encoded body of a PEM private-key block is hidden, and only that:
+# the BEGIN and END lines, any armour headers and the text around the block are shown
+# (_mask_private_keys).
 _CREDENTIAL_KEYS = frozenset(
     {
         "password",
@@ -170,6 +177,7 @@ _CREDENTIAL_KEYS = frozenset(
         "refresh_token",
         "private_key",
         "secret_key",
+        "access_key",
         "client_secret",
         "secret_id",
     }
@@ -224,7 +232,103 @@ _PUBLIC_KEY_PREFIXES = (
     "-----BEGIN SSH2 PUBLIC KEY-----",
     "-----BEGIN PGP PUBLIC KEY BLOCK-----",
 )
-_PRIVATE_KEY_RE = re.compile(r"PRIVATE KEY(?: BLOCK)?-----")
+# A private-key block's BEGIN line. The END line must repeat its label.
+_PRIVATE_KEY_BEGIN_RE = re.compile(r"-----BEGIN (?:[A-Z0-9]{1,16} ){0,3}PRIVATE KEY( BLOCK)?-----")
+# Line breaks inside a block, real or written as escapes (a key pasted into an env file).
+_PEM_LINE_BREAK_RE = re.compile(r"\r?\n|\\r\\n|\\n")
+_PEM_HEADER_RE = re.compile(r"[A-Za-z][A-Za-z0-9-]*: ?\S.*")
+_PEM_BASE64_LINE_RE = re.compile(r"[A-Za-z0-9+/]+={0,2}")
+_PGP_CHECKSUM_RE = re.compile(r"=[A-Za-z0-9+/]{4}")
+# The shortest private key in use, Ed25519 PKCS#8, is 48 bytes (64 characters).
+_PEM_MIN_BODY_CHARS = 44
+# Every line of an encoded body but the last has the format's line width (64 for PEM and
+# PGP, 70 for OpenSSH). A shorter one is not a key body.
+_PEM_MIN_LINE_CHARS = 60
+
+
+def _pem_lines(text: str) -> list[tuple[int, int]]:
+    """(start, end) of each line of ``text``, split on real and escaped line breaks."""
+    lines, start = [], 0
+    for m in _PEM_LINE_BREAK_RE.finditer(text):
+        lines.append((start, m.start()))
+        start = m.end()
+    lines.append((start, len(text)))
+    return lines
+
+
+def _encoded_body_span(text: str, start: int, end: int, pgp: bool) -> tuple[int, int] | None:
+    """Where in ``text[start:end]`` the encoded key lies, or None if that is not a key body.
+
+    Armour headers (``Proc-Type:``, ``Version:``) come first and stay outside the span.
+    After them every non-blank line must be base64 with no space, every line but the last
+    at least ``_PEM_MIN_LINE_CHARS`` long, and the whole at least ``_PEM_MIN_BODY_CHARS``
+    and decodable. A command or prose put between a BEGIN and an END line fails that, so
+    it is shown: the requesting agent writes this text, and what it hides here the
+    operator signs unseen.
+    """
+    first = last = None
+    encoded: list[str] = []
+    for line_start, line_end in _pem_lines(text[start:end]):
+        raw = text[start + line_start : start + line_end]
+        line = raw.strip()
+        if not line:
+            continue
+        if first is None and _PEM_HEADER_RE.fullmatch(line):
+            continue
+        if not (_PEM_BASE64_LINE_RE.fullmatch(line) or (pgp and _PGP_CHECKSUM_RE.fullmatch(line))):
+            return None
+        lead = len(raw) - len(raw.lstrip())
+        if first is None:
+            first = start + line_start + lead
+        last = start + line_start + lead + len(line)
+        encoded.append(line)
+    if first is None or last is None:
+        return None
+    if pgp and _PGP_CHECKSUM_RE.fullmatch(encoded[-1]):
+        encoded.pop()
+    if not encoded or any(len(line) < _PEM_MIN_LINE_CHARS for line in encoded[:-1]):
+        return None
+    body = "".join(encoded)
+    if len(body) < _PEM_MIN_BODY_CHARS:
+        return None
+    try:
+        base64.b64decode(body, validate=True)
+    except (binascii.Error, ValueError):
+        return None
+    return first, last
+
+
+def _private_key_spans(text: str) -> list[tuple[int, int]]:
+    """The encoded bodies of the private-key blocks in ``text``, in order.
+
+    A block with no END line (a truncated paste) runs to the end of the text, and is a
+    key body only if all of that text is one.
+    """
+    spans: list[tuple[int, int]] = []
+    pos = 0
+    while (m := _PRIVATE_KEY_BEGIN_RE.search(text, pos)) is not None:
+        end_line = "-----END " + m.group(0)[len("-----BEGIN ") :]
+        end = text.find(end_line, m.end())
+        stop = len(text) if end == -1 else end
+        span = _encoded_body_span(text, m.end(), stop, pgp=m.group(1) is not None)
+        if span is not None:
+            spans.append(span)
+        pos = m.end() if span is None else (stop if end == -1 else end + len(end_line))
+    return spans
+
+
+def _mask_private_keys(text: str) -> str:
+    """``text`` with each private key's encoded body replaced by its fingerprint."""
+    spans = _private_key_spans(text)
+    if not spans:
+        return text
+    out, pos = [], 0
+    for start, end in spans:
+        out.append(text[pos:start])
+        out.append(_fingerprint(text[start:end]))
+        pos = end
+    out.append(text[pos:])
+    return "".join(out)
 
 
 def _names_credential(key: str) -> bool:
@@ -239,8 +343,12 @@ def _names_credential(key: str) -> bool:
 
 
 def _names_key_material(key: str) -> bool:
-    normalised = _normalise_key(key)
-    return any(normalised == n or normalised.endswith("_" + n) for n in _KEY_MATERIAL_NAMES)
+    # Both spellings, as _names_credential: the camelCase split reads "ssh_KeY" as SSH_KE_Y.
+    plain = _KEY_SEPARATOR_RE.sub("_", key).upper()
+    for form in (_normalise_key(key), plain):
+        if any(form == n or form.endswith("_" + n) for n in _KEY_MATERIAL_NAMES):
+            return True
+    return plain.endswith(_GLUED_KEY_MATERIAL_SUFFIXES)
 
 
 def _is_public_key(value: Any) -> bool:
@@ -251,8 +359,6 @@ def _approver_hides_value(key: str, value: Any) -> bool:
     """Whether the signing display shows ``value`` under ``key`` as a fingerprint."""
     if isinstance(value, bool):
         return False
-    if isinstance(value, str) and _PRIVATE_KEY_RE.search(value):
-        return True
     if not key:
         return False
     if _names_credential(key):
@@ -310,6 +416,8 @@ def _display_value(value: Any, key: str = "", under_secret: bool = False) -> Any
         return value
     if sensitive or (under_secret and not _plain_member(key, value)):
         return _fingerprint(value)
+    if isinstance(value, str):
+        return _mask_private_keys(value)
     return value
 
 

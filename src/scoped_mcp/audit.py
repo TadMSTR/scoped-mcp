@@ -197,6 +197,25 @@ _GLUED_SENSITIVE_SUFFIXES = (
     "PRIVATEKEY",
     "ACCESSKEY",
 )
+# Key-material names glued on, matched like the list above: sshkey, signingkey, hmackey.
+# The separated forms (ssh_key, sshKey) already end in _KEY. Not credentials: the HITL
+# approver shows one of these when its value is a public key.
+_GLUED_KEY_MATERIAL_SUFFIXES = (
+    "SSHKEY",
+    "DEPLOYKEY",
+    "HOSTKEY",
+    "SIGNINGKEY",
+    "ENCRYPTIONKEY",
+    "MASTERKEY",
+    "HMACKEY",
+    "SESSIONKEY",
+    "CLIENTKEY",
+    "TLSKEY",
+    "SSLKEY",
+    "JWTKEY",
+    "GPGKEY",
+    "PGPKEY",
+)
 # Plural names for a collection of secrets: `secrets={"github": ...}`, `api_keys=[...]`.
 # Kept apart from the names above because they hide only a value that can hold a secret
 # (see _key_hides_value): `max_tokens` is a count, and a number under it stays readable.
@@ -557,7 +576,11 @@ def _key_looks_sensitive(key: str) -> bool:
     # Without the camelCase split too: "DB_PaSSWORD" splits to "DB_PA_SSWORD", which the
     # suffix test would miss, and the pre-1.24.0 plain upper-casing caught it.
     plain = _KEY_SEPARATOR_RE.sub("_", key).upper()
-    return plain.endswith(_SENSITIVE_SUFFIXES) or plain.endswith(_GLUED_SENSITIVE_SUFFIXES)
+    return (
+        plain.endswith(_SENSITIVE_SUFFIXES)
+        or plain.endswith(_GLUED_SENSITIVE_SUFFIXES)
+        or plain.endswith(_GLUED_KEY_MATERIAL_SUFFIXES)
+    )
 
 
 def _key_names_collection(key: str) -> bool:

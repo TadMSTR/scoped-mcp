@@ -911,6 +911,34 @@ def test_glued_token_env_value_is_redacted_by_value() -> None:
     )
 
 
+# One row per glued entry that only that entry decides (F-05): `ngrokapikey` ends in no
+# separated suffix and is no exact name, so only the glued APIKEY hides it. The glued
+# key-material names (F-04) are each decided by their own entry alone too.
+@pytest.mark.parametrize(
+    "name",
+    [
+        "ngrokapikey",
+        "sshkey",
+        "deploykey",
+        "hostkey",
+        "signingkey",
+        "encryptionkey",
+        "masterkey",
+        "hmackey",
+        "sessionkey",
+        "clientkey",
+        "tlskey",
+        "sslkey",
+        "jwtkey",
+        "gpgkey",
+        "pgpkey",
+    ],
+)
+def test_glued_names_decided_by_one_entry_match(name: str) -> None:
+    assert _key_looks_sensitive(name)
+    assert _sanitize_value({name: "plainvalue123"}) == {name: "<redacted>"}
+
+
 @pytest.mark.parametrize(
     "name", ["tokenizer", "tokens_used", "secretary", "keyboard", "monkey", "hotkey", "keys"]
 )
