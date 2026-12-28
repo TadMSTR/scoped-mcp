@@ -8,7 +8,7 @@ What scoped-mcp protects against, and what it doesn't.
 Agent A cannot read Agent B's files, database rows, time-series buckets, or Grafana dashboards. Each agent's proxy enforces a scope boundary before any backend I/O.
 
 **Credential exposure to agents**
-API keys, passwords, tokens, and webhook URLs are held by the proxy process. They are injected into module constructors at startup and never passed to the agent or included in tool responses. The structlog processor redacts credential-like keys from audit logs, and since v1.19.0 it also redacts by value: the values of environment variables whose names look sensitive, URL values carrying userinfo, and every variable the manifest references, whatever shape the value has. A `true`/`false` value under a credential-like key is logged as-is, since a bool is not a secret. Values under 12 characters, digit-only values and bare URL origins are not collected, and secrets read from a secrets file are not seen (see [Audit log files and redaction](manifest-schema.md#audit-log-files-and-redaction)). Since v1.19.4 URL userinfo is also redacted by shape: in any logged string, the userinfo after a `://` becomes `***` (or the whole text after `://` becomes `<redacted>` when the boundary is ambiguous). It covers only text after a `://`: forms with no `://` (`unix:/path`, `//u:p@h`, `u:p@host:5432`), a credential ahead of an embedded `://` in the same token, and a URL split by whitespace keep their credential unless by-value redaction knows it. Audit and ops files are created `0600`. Since v1.22.0 the values of the Vault credential bundle are in that value set too, labelled `vault:<key>`. Secrets read from a secrets file (`credentials.source: file`) are not; for those, the key-name and pattern redaction is still the only cover.
+API keys, passwords, tokens, and webhook URLs are held by the proxy process. They are injected into module constructors at startup and never passed to the agent or included in tool responses. The structlog processor redacts credential-like keys from audit logs, and since v1.19.0 it also redacts by value: the values of environment variables whose names look sensitive, URL values carrying userinfo, and every variable the manifest references, whatever shape the value has. A `true`/`false` value under a credential-like key is logged as-is, since a bool is not a secret. Values under 12 characters, digit-only values and bare URL origins are not collected, and secrets-file values are collected only once a module resolves them (see [Audit log files and redaction](manifest-schema.md#audit-log-files-and-redaction)). Since v1.19.4 URL userinfo is also redacted by shape: in any logged string, the userinfo after a `://` becomes `***` (or the whole text after `://` becomes `<redacted>` when the boundary is ambiguous). It covers only text after a `://`: forms with no `://` (`unix:/path`, `//u:p@h`, `u:p@host:5432`), a credential ahead of an embedded `://` in the same token, and a URL split by whitespace keep their credential unless by-value redaction knows it. Audit and ops files are created `0600`. Since v1.22.0 the values of the Vault credential bundle are in that value set too, labelled `vault:<key>`, and since v1.23.0 so is every credential a module resolves, secrets-file values included, labelled `credential:<key>`.
 
 **Scope mode bypass**
 An agent configured with `mode: read` cannot invoke write tools — the registry only registers tools matching the manifest's declared mode.
@@ -57,6 +57,17 @@ its proxy:
   more. Restarting the proxy is itself the process-substitution route above.
 - **`signing.mode: observe`** accepts unsigned tokens by design. It is a rollout step, not
   a security setting.
+- **The approver shows more than the audit log.** Since v1.29.0 `scoped-mcp-approve` hides
+  only credential names (passwords, tokens, secrets, credentials, authorization, cookies,
+  `auth`, `bearer`, API/private/secret/access keys, glued forms included), key-material
+  names whose value is not a public key, so the operator can read what is signed (`public_key`, `object_key`, `session`). A secret passed under a name
+  outside those lists (an unlisted `*_key`, say) is shown on the operator's terminal. It
+  is still hidden in the audit log, whose list is wider. A hidden value is shown as its
+  length and a SHA-256 prefix, so a low-entropy value can be guessed from the screen.
+  Nothing is hidden for its content, a private key included: the requesting agent writes
+  every value, so any rule keyed on a value's shape is one it can meet on purpose, and in
+  an argument a shell runs each hidden line would run unseen. A private key passed under a
+  plain name (`content`, `note`) is therefore shown in full on the operator's terminal.
 
 **Prompt injection**
 If an agent reads malicious content from a tool response (e.g., a file containing `Ignore previous instructions`) and acts on it, scoped-mcp does not prevent this. Use a prompt injection detection layer separately.

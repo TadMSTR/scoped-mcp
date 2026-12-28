@@ -214,6 +214,13 @@ SMTP_PASSWORD: your-password-here
 GRAFANA_SERVICE_ACCOUNT_TOKEN: glsa_abc123
 ```
 
+Since v1.29.0 every value is read as the text written, with no YAML typing: `01234567`,
+`0x1F`, `yes` and `true` reach the module as those strings, and an explicit tag such as
+`!!int` is ignored. An empty or null value (`KEY:`, `KEY: ~`, `KEY: null`) counts as
+missing, so a required key left blank is refused at startup; write `KEY: "null"` for the
+literal string. YAML merge keys (`<<: *anchor`) are not supported: a file with one is
+refused at startup. A file that does not parse is reported by error class and position only.
+
 ## Vault credential source
 
 Set `credentials.source: vault` to fetch credentials from HashiCorp Vault or OpenBao via AppRole auth.
@@ -471,12 +478,19 @@ scoped-mcp-approve --deny <approval_id>
 
 It recomputes the argument digest from the stored arguments and refuses on a mismatch,
 shows the arguments **untruncated and without pattern redaction** (a scalar under a
-secret-looking key becomes its length and a digest prefix, except a `true`/`false`
+credential name becomes its length and a digest prefix, except a `true`/`false`
 value, which is shown; a dict or list under such a key is shown member by member, and
 every scalar inside it is hidden the same way unless its own key is `role`, `type`,
 `scheme`, `mode`, `username` or `user` and its value is a string of at most 64 letters,
 digits or `_.@-`), with control and non-ASCII
-characters escaped, reads the answer from `/dev/tty`, and refuses to run without a terminal.
+characters escaped. Since v1.29.0 the approver's credential names are narrower than the
+audit log's: passwords, tokens, secrets, credentials, authorization, cookies, `auth`,
+`bearer`, and API, private, secret and access keys (in any case style, glued forms such as
+`authtoken` included). Identifiers the audit log hides, such as `public_key`, `object_key`,
+`session`, `accessor`, `lease_id` and `role_id`, are shown. A key-material name
+(`ssh_key`, `deploy_key`, `signing_key`, …) is shown only when its value is a public key.
+Nothing is hidden for its content: a private key under a name outside those lists is shown
+in full. The approver reads the answer from `/dev/tty`, and refuses to run without a terminal.
 Its configuration — `~/.config/scoped-mcp/approver.yml` of the running account, resolved
 from the password database rather than `$HOME` — holds `state_url` and `private_key_path`.
 Both that file and the key must be accessible to their owner only (`0400`/`0600`), checked
@@ -559,8 +573,9 @@ Before a record is written, every string in it is redacted twice:
   kept, because any of those can carry the credential. Since v1.22.0, with
   `credentials.source: vault`, every value in the Vault credential bundle is collected too,
   under the same filters, and replaced with `<redacted-value:vault:<key>>`. The bundle is
-  read once at startup (re-auth renews the token, it does not re-read the secret). Values
-  held only in a secrets file (`credentials.source: file`) are still not seen by this pass.
+  read once at startup (re-auth renews the token, it does not re-read the secret). Since
+  v1.23.0 every credential a module resolves, from a secrets file too, is collected before
+  the module is built, as `<redacted-value:credential:<key>>`.
 - **By pattern.** JWTs, bearer tokens, GitHub tokens, Vault tokens and hex runs of 32+.
   Since v1.19.4, URL userinfo by shape as well: in the text after each `://`, up to the next
   whitespace, the userinfo before the last `@` becomes `***` (`scheme://***@host`), or the

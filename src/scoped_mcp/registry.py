@@ -245,8 +245,8 @@ def _health_error(exc: BaseException, agent_id: str) -> str:
     env vars, the manifest's ${VAR} values, Vault values, every credential handed to a
     module; except values under 12 characters, digit-only values and bare URL origins); URL
     userinfo; and URL query strings. A secret in none of those, and not matched by a filter
-    pattern, is not caught. The ops log keeps the unscreened form;
-    the health file and alerts keep only the type.
+    pattern, is not caught. The ops log's ``module_startup_failed`` line records this
+    screened form too; the health file and alerts keep only the type.
     """
     name = type(exc).__name__
     try:
@@ -275,7 +275,9 @@ def _redact_module_errors(module_health: dict) -> dict:
     message already screened for the agent by ``_health_error``. Screening is not
     removal: it can still embed upstream text the filter let through. Anything written
     to a file or pushed to an alert gets the type half only; the screened string goes to
-    the authenticated status tool, and the unscreened one only to the ops log.
+    the authenticated status tool and the ops log's ``module_startup_failed`` line. The
+    ops log's ``module_init_failed`` and ``module_import_failed`` lines keep the raw
+    exception text, for diagnosis (``test_ops_log_keeps_the_full_detail``).
 
     Entries without an ``error`` pass through unchanged, so a ``running`` module
     is untouched.
@@ -449,6 +451,7 @@ def _make_module_lifespan(
     optional_modules: set[str] | None = None,
     selfheal_retry: Callable[[str], Awaitable[ToolModule | None]] | None = None,
     instances: dict[str, ToolModule] | None = None,
+    on_startup_failed: Callable[[str], None] | None = None,
 ) -> object:
     """Build a FastMCP-compatible lifespan that calls startup/shutdown on all modules.
 
@@ -476,6 +479,10 @@ def _make_module_lifespan(
     instances: live module instances keyed by manifest name, shared by reference with
         build_server and updated in place when the self-healer replaces one. Folded
         into every health-file write as ``tool_inventory`` (vikunja#517).
+    on_startup_failed: optional callback taking a module name, called once that module's
+        startup() has raised and its instance has been shut down. build_server passes one
+        that unregisters the module's tools, so nothing dispatches to the dead instance
+        until the self-healer registers a recovered one (598db27b8b4fd421).
     """
     if module_health is None:
         module_health = {}
@@ -533,6 +540,29 @@ def _make_module_lifespan(
                     )
                 await vault_source.start_renewal()
 
+            async def _drop_failed_instance(manifest_name: str, mod: ToolModule) -> None:
+                # As _retry_module does for a half-started instance: it may hold a
+                # subprocess or socket, and with its tools still registered an agent call
+                # would bring it back to life next to the one the healer builds.
+                started[:] = [(n, m) for n, m in started if m is not mod]
+                if instances.get(manifest_name) is mod:
+                    del instances[manifest_name]
+                try:
+                    await mod.shutdown()
+                except Exception as exc:
+                    ops.error(
+                        "module_shutdown_error", module=manifest_name, error=type(exc).__name__
+                    )
+                if on_startup_failed is not None:
+                    try:
+                        on_startup_failed(manifest_name)
+                    except Exception as exc:  # must never take the other modules down
+                        ops.error(
+                            "module_unregister_failed",
+                            module=manifest_name,
+                            error=type(exc).__name__,
+                        )
+
             async def _start(manifest_name: str, mod: ToolModule) -> None:
                 ops.info("module_startup", module=manifest_name)
                 started.append((manifest_name, mod))  # before await — always captured for cleanup
@@ -544,15 +574,13 @@ def _make_module_lifespan(
             )
 
             startup_failed: list[str] = []
-            for (manifest_name, _mod), result in zip(module_instances, results, strict=False):
+            for (manifest_name, mod), result in zip(module_instances, results, strict=False):
                 if isinstance(result, BaseException):
-                    err = f"{type(result).__name__}: {result}"
+                    err = _health_error(result, agent_id)
                     ops.error("module_startup_failed", module=manifest_name, error=err)
-                    module_health[manifest_name] = {
-                        "status": "failed_startup",
-                        "error": _health_error(result, agent_id),
-                    }
+                    module_health[manifest_name] = {"status": "failed_startup", "error": err}
                     startup_failed.append(manifest_name)
+                    await _drop_failed_instance(manifest_name, mod)
                 else:
                     module_health.setdefault(manifest_name, {})["status"] = "running"
 
@@ -638,7 +666,9 @@ def _make_module_lifespan(
                 try:
                     await mod.shutdown()
                 except Exception as exc:
-                    ops.error("module_shutdown_error", module=manifest_name, error=str(exc))
+                    ops.error(
+                        "module_shutdown_error", module=manifest_name, error=type(exc).__name__
+                    )
             if vault_source is not None:
                 await vault_source.close()
 
@@ -1370,6 +1400,9 @@ def build_server(
     # was already mounted at startup — the documented live-linking path, rather
     # than mounting onto a parent that is already serving.
     module_children: dict[str, FastMCP] = {}
+    # Bare tool names registered at startup, per module, so a module whose startup()
+    # then fails can be taken off its child again (_unregister_module_tools).
+    startup_tool_names: dict[str, list[str]] = {}
 
     async def _retry_module(module_name: str) -> ToolModule | None:
         """Re-run instantiate → startup → register-tools for one failed module.
@@ -1451,6 +1484,42 @@ def build_server(
         module_health[module_name] = {"status": "running"}
         return instance
 
+    def _unregister_module_tools(module_name: str) -> None:
+        """Take a module's tools off its child after its startup() failed.
+
+        The module then looks like one that failed to initialise: no tools listed, none
+        dispatchable. The healer's _register_module_tools adds them back, onto the same
+        mounted child, for the recovered instance.
+        """
+        child = module_children.get(module_name)
+        if child is None:
+            return
+        module_cfg = manifest.modules[module_name]
+        names = startup_tool_names.get(module_name, [])
+        removed = 0
+        failure: str | None = None
+        for name in names:
+            try:
+                child.local_provider.remove_tool(name)
+            except KeyError:
+                continue  # already absent
+            except Exception as exc:  # a FastMCP API change: say so, don't report success
+                failure = failure or type(exc).__name__
+                continue
+            removed += 1
+        if failure is not None:
+            ops.error(
+                "module_unregister_failed",
+                module=module_name,
+                error=failure,
+                tools=len(names),
+                removed=removed,
+            )
+            return
+        ops.info(
+            "module_tools_unregistered", module=module_name, mode=module_cfg.mode, removed=removed
+        )
+
     # Create the parent server with the module lifespan.
     # auth (a FastMCP TokenVerifier / AuthProvider) is set only for the HTTP transport —
     # it enforces bearer authentication on every request before tool dispatch. None (stdio)
@@ -1465,6 +1534,7 @@ def build_server(
             optional_modules=optional_modules,
             selfheal_retry=_retry_module,
             instances=instance_registry,
+            on_startup_failed=_unregister_module_tools,
         ),
         auth=auth,
     )
@@ -1485,18 +1555,19 @@ def build_server(
     # Register tools for the modules that instantiated cleanly.
     registered_tool_names: list[str] = []
     for module_name, module_cfg, instance in all_instances:
-        registered_tool_names.extend(
-            _register_module_tools(
-                module_children[module_name],
-                module_name,
-                module_cfg,
-                instance,
-                chain,
-                middleware,
-                agent_ctx,
-                ops,
-            )
+        audit_names = _register_module_tools(
+            module_children[module_name],
+            module_name,
+            module_cfg,
+            instance,
+            chain,
+            middleware,
+            agent_ctx,
+            ops,
         )
+        prefix = f"{module_name}_"
+        startup_tool_names[module_name] = [n.removeprefix(prefix) for n in audit_names]
+        registered_tool_names.extend(audit_names)
 
     # Always-present status tool — no module namespace prefix.
     _register_status_tool(

@@ -18,8 +18,11 @@ What it does on approve:
    proves nothing by itself; what is displayed and what is signed must both be
    derived from the same arguments.
 3. Shows agent, tool and those arguments — nothing truncated or pattern-redacted,
-   scalar values under secret-looking keys replaced by their length and a digest prefix
-   (hidden, but still distinguishable; a dict or list under such a key is shown member
+   scalar values under credential names replaced by their length and a digest prefix
+   (``_approver_hides_value``, narrower than the audit log's list: identifiers such as
+   ``public_key``, ``object_key`` and ``session`` are shown, a key-material name such as
+   ``ssh_key`` only when its value is a public key; nothing is hidden for its content;
+   hidden, but still distinguishable; a dict or list under such a key is shown member
    by member, and every scalar below it is hidden too unless its own key is a
    plain one such as ``role`` and its value a short string with no space or colon),
    and every control or non-ASCII character
@@ -55,7 +58,13 @@ from typing import Any
 
 import yaml
 
-from .audit import _key_hides_value
+from .audit import (
+    _GLUED_KEY_MATERIAL_SUFFIXES,
+    _GLUED_SENSITIVE_SUFFIXES,
+    _KEY_SEPARATOR_RE,
+    _key_names_collection,
+    _normalise_key,
+)
 from .hitl import (
     ISSUED_MARKER_DECIDED,
     ISSUED_MARKER_GRACE_SECONDS,
@@ -125,6 +134,142 @@ def _fingerprint(value: Any) -> str:
     return f"<hidden: {len(canonical)} chars, sha256 {digest}>"
 
 
+# What the approver hides (2280a4f2319db890). Not the audit log's list: that one hides
+# every *_KEY name and Vault identifiers (session, accessor, lease_id, role_id), which is
+# cheap in a log but here hid what the operator signs (whose public key, which object,
+# which session). Three classes:
+#
+#   credential names    always hidden: passwords, tokens, secrets, credentials,
+#                       authorization, cookies, bearer and auth values, API, private,
+#                       secret and access keys, Vault secret_id, and the glued forms
+#   key-material names  hidden unless the value is a public key: ssh_key, deploy_key,
+#                       signing_key, the glued sshkey and the like hold either half
+#                       of a key pair
+#   everything else     shown: public_key, object_key, cache_key, session, accessor, ...
+#
+# Nothing is hidden for its content. The requesting agent writes every value, so a rule
+# keyed on what a value looks like (a PEM block, a key body) is one it can meet on
+# purpose: in a command that a shell runs, each line it hides is a line that runs unseen
+# (F-01, R2-01). A private key under a plain name is shown, on the operator's terminal.
+_CREDENTIAL_KEYS = frozenset(
+    {
+        "password",
+        "passwd",
+        "passphrase",
+        "pass",
+        "requirepass",
+        "masterauth",
+        "token",
+        "secret",
+        "credential",
+        "credentials",
+        "authorization",
+        "auth",
+        "auth_header",
+        "cookie",
+        "cookies",
+        "bearer",
+        "api_key",
+        "apikey",
+        "access_token",
+        "refresh_token",
+        "private_key",
+        "secret_key",
+        "access_key",
+        "client_secret",
+        "secret_id",
+    }
+)
+_CREDENTIAL_SUFFIXES = (
+    "_TOKEN",
+    "_PASSWORD",
+    "_PASSWD",
+    "_PASSPHRASE",
+    "_PWD",
+    "_PASS",
+    "_SECRET",
+    "_SECRET_ID",
+    "_CREDENTIAL",
+    "_CREDENTIALS",
+    "_AUTH",
+    "_AUTHORIZATION",
+    "_AUTH_HEADER",
+    "_COOKIE",
+    "_COOKIES",
+    "_API_KEY",
+    "_APIKEY",
+    "_PRIVATE_KEY",
+    "_SECRET_KEY",
+    "_ACCESS_KEY",
+)
+_KEY_MATERIAL_NAMES = (
+    "SSH_KEY",
+    "DEPLOY_KEY",
+    "HOST_KEY",
+    "SIGNING_KEY",
+    "ENCRYPTION_KEY",
+    "MASTER_KEY",
+    "HMAC_KEY",
+    "SESSION_KEY",
+    "CLIENT_KEY",
+    "TLS_KEY",
+    "SSL_KEY",
+    "JWT_KEY",
+    "GPG_KEY",
+    "PGP_KEY",
+)
+_PUBLIC_KEY_PREFIXES = (
+    "ssh-ed25519 ",
+    "ssh-rsa ",
+    "ssh-dss ",
+    "ecdsa-sha2-",
+    "sk-ssh-ed25519@openssh.com ",
+    "sk-ecdsa-sha2-",
+    "-----BEGIN PUBLIC KEY-----",
+    "-----BEGIN RSA PUBLIC KEY-----",
+    "-----BEGIN SSH2 PUBLIC KEY-----",
+    "-----BEGIN PGP PUBLIC KEY BLOCK-----",
+)
+
+
+def _names_credential(key: str) -> bool:
+    if key.lower() in _CREDENTIAL_KEYS:
+        return True
+    normalised = _normalise_key(key)
+    if normalised.lower() in _CREDENTIAL_KEYS or normalised.endswith(_CREDENTIAL_SUFFIXES):
+        return True
+    # Without the camelCase split, as audit._key_looks_sensitive does ("DB_PaSSWORD").
+    plain = _KEY_SEPARATOR_RE.sub("_", key).upper()
+    return plain.endswith(_CREDENTIAL_SUFFIXES) or plain.endswith(_GLUED_SENSITIVE_SUFFIXES)
+
+
+def _names_key_material(key: str) -> bool:
+    # Both spellings, as _names_credential: the camelCase split reads "ssh_KeY" as SSH_KE_Y.
+    plain = _KEY_SEPARATOR_RE.sub("_", key).upper()
+    for form in (_normalise_key(key), plain):
+        if any(form == n or form.endswith("_" + n) for n in _KEY_MATERIAL_NAMES):
+            return True
+    return plain.endswith(_GLUED_KEY_MATERIAL_SUFFIXES)
+
+
+def _is_public_key(value: Any) -> bool:
+    return isinstance(value, str) and value.startswith(_PUBLIC_KEY_PREFIXES)
+
+
+def _approver_hides_value(key: str, value: Any) -> bool:
+    """Whether the signing display shows ``value`` under ``key`` as a fingerprint."""
+    if isinstance(value, bool):
+        return False
+    if not key:
+        return False
+    if _names_credential(key):
+        return True
+    if _names_key_material(key):
+        return not _is_public_key(value)
+    # Plural names (secrets, api_keys): text and containers only, a number is a count.
+    return _key_names_collection(key) and isinstance(value, str | bytes | dict | list | tuple)
+
+
 # Member keys whose value may be shown under a secret-looking ancestor: what they hold says
 # what is being signed (``auth: {"role": "admin"}``). The key alone doesn't make the value
 # safe to show (``scheme: "Basic <b64>"``, ``user: "name:password"``), so the value must also
@@ -147,13 +292,14 @@ def _display_value(value: Any, key: str = "", under_secret: bool = False) -> Any
     Unlike the audit sanitiser, this never truncates and never pattern-redacts:
     the requesting agent controls every value, so text rewritten to
     ``<redacted-hex>`` (a commit SHA, say) or cut at 500 characters is text the
-    operator approves without seeing. Only a value under a secret-looking key is
+    operator approves without seeing. Only a value under a credential name
+    (``_approver_hides_value``) is
     kept off the screen, and even then it is replaced by its length and a digest
     prefix, so two different hidden values never look identical. A bool is shown: it is
     never a secret, and a toggle such as ``skipAuth: true`` is what the operator most
     needs to read.
 
-    A container under a secret-looking key is shown member by member, never hidden
+    A container under a credential name is shown member by member, never hidden
     whole, so its structure stays readable. Every scalar below that key is hidden,
     however deep, unless its own key is in ``_PLAIN_MEMBER_KEYS`` and its value is a
     short, token-free string: ``auth: {"role": "admin", "basic": ...}`` shows the role and
@@ -162,7 +308,7 @@ def _display_value(value: Any, key: str = "", under_secret: bool = False) -> Any
     a list the key hides passes that on: under a plural name a number is shown on its own
     (a count) but hidden as a member of the list (``secrets: [482913]``).
     """
-    sensitive = _key_hides_value(key, value)
+    sensitive = _approver_hides_value(key, value)
     if isinstance(value, dict):
         return {k: _display_value(v, k, under_secret or sensitive) for k, v in value.items()}
     if isinstance(value, list):

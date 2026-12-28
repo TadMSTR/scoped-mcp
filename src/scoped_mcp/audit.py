@@ -179,10 +179,43 @@ _SENSITIVE_SUFFIXES = (
     "_COOKIES",
 )
 # Suffixes that also match glued on, with no separator: PGPASSWORD, MYSQLPASSWD,
-# REDIS_REQUIREPASS, REDIS_MASTERAUTH. Bare PWD/PASS are left out: PWD is usually a
-# working directory, and *PASS ends "bypass". An exact "pass" key is in _SENSITIVE_KEYS
-# instead.
-_GLUED_SENSITIVE_SUFFIXES = ("PASSWORD", "PASSWD", "REQUIREPASS", "MASTERAUTH")
+# REDIS_REQUIREPASS, REDIS_MASTERAUTH, and the all-lowercase names a case split cannot
+# break up: authtoken (ngrok's config key), accesstoken, clientsecret, secretkey (#1759
+# (id 1842)). Bare PWD/PASS are left out: PWD is usually a working directory, and *PASS
+# ends "bypass". An exact "pass" key is in _SENSITIVE_KEYS instead. Bare KEY is left out
+# too (keyboard, monkey, hotkey): only the key forms that are always a credential glue on.
+# Every name here is a credential, so the HITL approver uses this list as well.
+_GLUED_SENSITIVE_SUFFIXES = (
+    "PASSWORD",
+    "PASSWD",
+    "REQUIREPASS",
+    "MASTERAUTH",
+    "TOKEN",
+    "SECRET",
+    "APIKEY",
+    "SECRETKEY",
+    "PRIVATEKEY",
+    "ACCESSKEY",
+)
+# Key-material names glued on, matched like the list above: sshkey, signingkey, hmackey.
+# The separated forms (ssh_key, sshKey) already end in _KEY. Not credentials: the HITL
+# approver shows one of these when its value is a public key.
+_GLUED_KEY_MATERIAL_SUFFIXES = (
+    "SSHKEY",
+    "DEPLOYKEY",
+    "HOSTKEY",
+    "SIGNINGKEY",
+    "ENCRYPTIONKEY",
+    "MASTERKEY",
+    "HMACKEY",
+    "SESSIONKEY",
+    "CLIENTKEY",
+    "TLSKEY",
+    "SSLKEY",
+    "JWTKEY",
+    "GPGKEY",
+    "PGPKEY",
+)
 # Plural names for a collection of secrets: `secrets={"github": ...}`, `api_keys=[...]`.
 # Kept apart from the names above because they hide only a value that can hold a secret
 # (see _key_hides_value): `max_tokens` is a count, and a number under it stays readable.
@@ -543,7 +576,11 @@ def _key_looks_sensitive(key: str) -> bool:
     # Without the camelCase split too: "DB_PaSSWORD" splits to "DB_PA_SSWORD", which the
     # suffix test would miss, and the pre-1.24.0 plain upper-casing caught it.
     plain = _KEY_SEPARATOR_RE.sub("_", key).upper()
-    return plain.endswith(_SENSITIVE_SUFFIXES) or plain.endswith(_GLUED_SENSITIVE_SUFFIXES)
+    return (
+        plain.endswith(_SENSITIVE_SUFFIXES)
+        or plain.endswith(_GLUED_SENSITIVE_SUFFIXES)
+        or plain.endswith(_GLUED_KEY_MATERIAL_SUFFIXES)
+    )
 
 
 def _key_names_collection(key: str) -> bool:
@@ -554,7 +591,11 @@ def _key_names_collection(key: str) -> bool:
 
 
 def _key_hides_value(key: str, value: Any) -> bool:
-    """Whether ``value`` under ``key`` is kept out of the audit record and HITL displays.
+    """Whether ``value`` under ``key`` is kept out of the audit record and the HITL summary.
+
+    The approver's signing display has its own, narrower rule
+    (``hitl_approver._approver_hides_value``): over-hiding is cheap in a log, but there it
+    hides what the operator signs.
 
     A bool is never a secret, and hiding one hides security toggles ("skipAuth": true)
     whose names end like a secret's. Under a plural collection name only text, bytes and

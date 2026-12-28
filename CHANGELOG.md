@@ -5,6 +5,70 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.29.0] — 2026-12-28
+
+Fixes left open when the 1.23.0-1.28.0 hardening series closed: the secrets-file parse
+error, more secret-name spellings, the HITL approver hiding what the operator signs, and
+a module whose startup fails staying live.
+
+### Changed
+- **Secrets-file values are read as the text written** (#1892 (id 1975)). The file is
+  parsed with no YAML typing: `01234567`, `0x1F`, `yes` and `true` reach the module as
+  those strings (1.28.0 passed `342391`, `31`, `True` and `True`), and an explicit tag
+  such as `!!int` is ignored. **An empty or null value (`KEY:`, `KEY: ~`, `KEY: null`) now
+  counts as missing:** a required key left blank is refused at startup instead of
+  loading as the credential `"None"`, and an optional one is omitted. Write `KEY: "null"`
+  for the literal string. **A YAML merge key (`<<: *anchor`) is refused** at startup with
+  an error saying so: the keys it would bring in are not read, so write each key out.
+- **The HITL approver has its own, narrower list of names it hides.** It hides credential
+  names only (passwords, tokens, secrets, credentials, authorization, cookies, `auth`,
+  `bearer`, and API, private, secret and access keys, bare `access_key` and glued forms
+  included). Names the
+  audit log hides but that say what is being signed are now shown: `public_key`,
+  `object_key`, `cache_key`, `session`, `accessor`, `lease_id`, `role_id`. A key-material
+  name (`ssh_key`, `deploy_key`, `signing_key`, …, glued forms such as `sshkey` included)
+  is shown only when its value is a public key. Nothing is hidden for its content: a
+  private key under a name outside those lists (`content`, `note`) is shown on the
+  operator's terminal, and private-key marker text cannot hide any part of a command. The
+  audit log and the stored HITL summary are unchanged apart from the names below.
+
+### Fixed
+- **A secrets file with a tagged value (`!!int`, `!!float`, `!!bool`) put the value in
+  the error.** The constructor raised a plain `ValueError` or `KeyError` quoting it, and it
+  reached the ops log, `module_health` and `scoped_mcp_status` before the value was in the
+  redaction set. Any parse or decode failure is now a `CredentialError` naming the error
+  class and position only. The error carries no `__context__`, and no frame on its
+  traceback holds the file text, a YAML Mark (whose buffer is the whole file) or a parsed
+  value; the missing-key and non-mapping errors drop the parsed values before raising.
+- **All-lowercase glued names were not treated as secrets** (#1759 (id 1842)):
+  `authtoken` (ngrok's config key), `accesstoken`, `apitoken`, `clientsecret`,
+  `secretkey`, `privatekey` and `accesskey`, in any case and after a prefix
+  (`NGROK_AUTHTOKEN`). The glued-suffix rule now covers `TOKEN`, `SECRET`, `APIKEY`,
+  `SECRETKEY`, `PRIVATEKEY` and `ACCESSKEY`, and glued key-material names (`sshkey`,
+  `signingkey`, `hmackey`, `encryptionkey`, …) are hidden in the audit log as their
+  separated forms are. Environment variables with such names join the by-value redaction
+  set.
+- **A module whose `startup()` failed kept a live instance.** Its tools stayed
+  registered, so an agent call could bring a stdio upstream back on the failed instance,
+  and the self-healer then started a second one; the first was never shut down. The
+  instance is now shut down at once and its tools are unregistered until the healer
+  registers the recovered instance. A removal that fails for any reason but the tool
+  already being gone is logged as `module_unregister_failed`, not as success.
+- **`module_startup_failed` wrote the exception text to the ops log unscreened.** It now
+  records the screened form `scoped_mcp_status` shows, and `module_shutdown_error` at exit
+  records the error class only.
+
+### Tests
+- The DNS-rebinding pin in `http_proxy` is tested on the wire: a request goes to the
+  validated IP with the original `Host` header and `sni_hostname`.
+- The acronym boundary of the key-name split is pinned on its own (`AWSKey`,
+  `HTTPCookie`, `DBPass`, `HTTPAuth`).
+
+### Docs
+- `docs/manifest-schema.md` and `docs/threat-model.md` said secrets-file values never
+  reach the by-value redaction set. Since 1.23.0 every credential a module resolves is
+  collected, as `credential:<key>`.
+
 ## [1.28.0] — 2026-12-26
 
 Fixes in the built-in modules: credentials, outbound text, resource limits and scope

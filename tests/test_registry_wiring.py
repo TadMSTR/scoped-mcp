@@ -9,11 +9,14 @@ Each test here calls a tool through the server, not on the module instance.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import json
 import time
 from typing import Any, ClassVar
 from unittest.mock import patch
 
 import pytest
+import structlog
 from fastmcp import Client
 from fastmcp.exceptions import ToolError
 
@@ -495,3 +498,215 @@ async def test_lifespan_starts_vault_renewal_and_reports_health_edges(
         assert sent[-1][0] == "vault_credentials_recovered"
 
     assert source.closed
+
+
+# ── a module whose startup() fails is shut down and unregistered (598db27b8b4fd421) ──
+# The lifespan used to mark it failed_startup and leave the instance in `started`, its
+# tools dispatchable. On a stdio mcp_proxy an agent call then respawned the upstream on
+# the old instance, and the healer built a second one: two live upstreams, the first
+# never shut down until the process exited.
+
+
+class _SpawningModule(_WiringModule):
+    """Stands in for a stdio proxy: an upstream "process" per instance, counted."""
+
+    name = "spawning"
+    startup_ok: ClassVar[bool] = False
+    live: ClassVar[set[int]] = set()
+    # Every instance built and every shutdown() call, by instance: the healer may retry
+    # (and shut down a failed attempt) before startup_ok flips, so a global count isn't
+    # fixed (CR-04).
+    instances: ClassVar[list[Any]] = []
+    shut: ClassVar[list[Any]] = []
+
+    def __init__(self, agent_ctx: Any, credentials: dict, config: dict) -> None:
+        super().__init__(agent_ctx, credentials, config)
+        self._upstream: int | None = None
+        type(self).instances.append(self)
+
+    def _spawn(self) -> None:
+        if self._upstream is None:
+            self._upstream = id(self)
+            type(self).live.add(self._upstream)
+
+    async def startup(self) -> None:
+        self._spawn()
+        if not type(self).startup_ok:
+            # The upstream died during the handshake: not running, nothing to keep.
+            type(self).live.discard(self._upstream)
+            self._upstream = None
+            raise ConnectionResetError("upstream exited during initialize")
+
+    async def shutdown(self) -> None:
+        type(self).shut.append(self)
+        if self._upstream is not None:
+            type(self).live.discard(self._upstream)
+            self._upstream = None
+
+    @tool(mode="read")
+    async def call(self, body: str = "") -> str:
+        self._spawn()  # _reconnect_persistent: a call with no client spawns one
+        return "called"
+
+
+@pytest.fixture
+def spawning(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(_SpawningModule, "startup_ok", False)
+    monkeypatch.setattr(_SpawningModule, "live", set())
+    monkeypatch.setattr(_SpawningModule, "instances", [])
+    monkeypatch.setattr(_SpawningModule, "shut", [])
+
+
+def test_failed_startup_module_leaves_one_upstream_after_a_call_and_a_heal(
+    agent_ctx: AgentContext, fast_selfheal: None, spawning: None
+) -> None:
+    from starlette.testclient import TestClient
+
+    manifest = Manifest.model_validate(
+        {
+            "agent_type": "research",
+            "modules": {"up": {"type": "spawning", "mode": "read", "config": {}}},
+        }
+    )
+    with patch(
+        "scoped_mcp.registry._discover_module_classes",
+        return_value=({"spawning": _SpawningModule}, {}),
+    ):
+        server = build_server(agent_ctx, manifest, transport="http")
+
+    with TestClient(server.http_app()) as client:
+        assert client.get("/health").status_code != 200
+        first = _SpawningModule.instances[0]
+        shut_after_startup = list(_SpawningModule.shut)
+        names_while_failed = {t.name for t in client.portal.call(server.list_tools)}
+        # An agent call while the module is failed (FastMCP answers an unknown tool).
+        with contextlib.suppress(Exception):
+            client.portal.call(server.call_tool, "up_call", {})
+
+        _SpawningModule.startup_ok = True
+        deadline = time.monotonic() + 15.0
+        while client.get("/health").status_code != 200:
+            if time.monotonic() > deadline:
+                pytest.fail("spawning module never recovered")
+            time.sleep(0.05)
+        assert _text(client.portal.call(server.call_tool, "up_call", {})) == "called"
+        assert len(_SpawningModule.live) == 1, "a failed instance kept an upstream alive"
+
+        # The failed instance was shut down at once, and its tool was gone until the heal.
+        assert any(m is first for m in shut_after_startup)
+        assert "up_call" not in names_while_failed
+
+    # Process exit shuts the recovered instance down; no instance is shut twice, and
+    # every one the startup or the healer built was shut.
+    assert _SpawningModule.live == set()
+    shut_ids = [id(m) for m in _SpawningModule.shut]
+    assert len(shut_ids) == len(set(shut_ids)), "an instance was shut down twice"
+    assert set(shut_ids) == {id(m) for m in _SpawningModule.instances}
+
+
+# ── an unregister that fails is logged as a failure (F-03) ──────────────────────
+# Only KeyError (a tool already absent) is expected from remove_tool. Anything else (a
+# FastMCP API change) used to be suppressed, and module_tools_unregistered logged anyway.
+
+
+def _failed_startup_logs(
+    agent_ctx: AgentContext, module_cls: type, remove_tool_error: Exception | None = None
+) -> list:
+    manifest = Manifest.model_validate(
+        {
+            "agent_type": "research",
+            "modules": {"up": {"type": module_cls.name, "mode": "read", "config": {}}},
+        }
+    )
+    with patch(
+        "scoped_mcp.registry._discover_module_classes",
+        return_value=({module_cls.name: module_cls}, {}),
+    ):
+        server = build_server(agent_ctx, manifest, transport="http")
+    from starlette.testclient import TestClient
+
+    with structlog.testing.capture_logs() as logs, contextlib.ExitStack() as stack:
+        if remove_tool_error is not None:
+            stack.enter_context(
+                patch(
+                    "fastmcp.server.providers.local_provider.LocalProvider.remove_tool",
+                    side_effect=remove_tool_error,
+                )
+            )
+        with TestClient(server.http_app()) as client:
+            assert client.get("/health").status_code != 200
+    return logs
+
+
+def test_unregister_failure_is_logged_not_reported_as_success(
+    agent_ctx: AgentContext, spawning: None
+) -> None:
+    logs = _failed_startup_logs(agent_ctx, _SpawningModule, TypeError("api changed"))
+    events = [e["event"] for e in logs]
+    assert "module_tools_unregistered" not in events
+    failed = [e for e in logs if e["event"] == "module_unregister_failed"]
+    assert failed and failed[0]["error"] == "TypeError" and failed[0]["removed"] == 0
+
+
+def test_unregister_counts_the_tools_removed(agent_ctx: AgentContext, spawning: None) -> None:
+    logs = _failed_startup_logs(agent_ctx, _SpawningModule)
+    done = [e for e in logs if e["event"] == "module_tools_unregistered"]
+    assert done and done[0]["removed"] >= 1
+    assert not [e for e in logs if e["event"] == "module_unregister_failed"]
+
+
+# ── module_startup_failed logs the screened error (F-06) ────────────────────────
+
+
+class _QuotingModule(_SpawningModule):
+    name = "quoting"
+
+    async def startup(self) -> None:
+        raise RuntimeError("upstream refused https://upstream.example/init?token=qs-leak-4471")
+
+
+def test_startup_failure_log_is_screened(agent_ctx: AgentContext, spawning: None) -> None:
+    logs = _failed_startup_logs(agent_ctx, _QuotingModule)
+    failed = [e for e in logs if e["event"] == "module_startup_failed"]
+    assert failed and failed[0]["error"].startswith("RuntimeError: ")
+    assert "qs-leak-4471" not in json.dumps(logs, default=str)
+
+
+# ── a failing shutdown logs the error class only (R2-03) ────────────────────────
+
+
+# Built in pieces so no secret scanner reads a key in this file.
+_SHUTDOWN_SENTINEL = "shut-leak" + "-5582"
+
+
+class _ShutdownQuotingModule(_SpawningModule):
+    name = "shutquoting"
+
+    async def shutdown(self) -> None:
+        await super().shutdown()
+        raise RuntimeError(f"close failed, upstream said {_SHUTDOWN_SENTINEL}")
+
+
+def test_shutdown_failure_logs_the_error_class_only(
+    agent_ctx: AgentContext, spawning: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from starlette.testclient import TestClient
+
+    monkeypatch.setattr(_SpawningModule, "startup_ok", True)
+    manifest = Manifest.model_validate(
+        {
+            "agent_type": "research",
+            "modules": {"up": {"type": "shutquoting", "mode": "read", "config": {}}},
+        }
+    )
+    with patch(
+        "scoped_mcp.registry._discover_module_classes",
+        return_value=({"shutquoting": _ShutdownQuotingModule}, {}),
+    ):
+        server = build_server(agent_ctx, manifest, transport="http")
+    with structlog.testing.capture_logs() as logs:
+        with TestClient(server.http_app()):
+            pass
+    failed = [e for e in logs if e["event"] == "module_shutdown_error"]
+    assert failed and failed[0]["error"] == "RuntimeError"
+    assert _SHUTDOWN_SENTINEL not in json.dumps(logs, default=str)

@@ -257,3 +257,66 @@ async def test_delete_empty_response(proxy_module: HttpProxyModule, _mock_public
     respx.delete("https://api.example.com/item/1").mock(return_value=Response(204))
     result = await proxy_module.delete(service="my_api", path="/item/1")
     assert result == {"status": "deleted"}
+
+
+# ── the DNS-rebinding pin reaches the wire (d6141baea530992b) ─────────────────
+# Every request test above stubs _resolve_and_check to None, which makes the pinned
+# transport a no-op. Here it returns a validated public IP, and a recording base transport
+# stands in for the network: the request must go to that IP, keep the Host header, and
+# carry the original name as sni_hostname for certificate validation.
+
+_PINNED_IP = "93.184.216.34"
+
+
+@pytest.fixture
+def _recorded_requests(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
+    import httpx
+
+    import scoped_mcp.modules.http_proxy as _hp
+
+    sent: list[Any] = []
+
+    async def _validated(host: str) -> str | None:
+        return _PINNED_IP
+
+    async def _record(self: Any, request: Any) -> Any:
+        sent.append(request)
+        return Response(200, json={"ok": True}, request=request)
+
+    monkeypatch.setattr(_hp, "_resolve_and_check", _validated)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", _record)
+    return sent
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("verb", ["get", "post", "put", "delete"])
+async def test_request_is_sent_to_the_validated_ip(
+    proxy_module: HttpProxyModule, _recorded_requests: list[Any], verb: str
+) -> None:
+    kwargs: dict[str, Any] = {"service": "my_api", "path": "/items"}
+    if verb in ("post", "put"):
+        kwargs["body"] = {"a": 1}
+    await getattr(proxy_module, verb)(**kwargs)
+
+    assert len(_recorded_requests) == 1
+    request = _recorded_requests[0]
+    assert request.url.host == _PINNED_IP
+    assert request.url.path == "/items"
+    assert request.headers["host"] == "api.example.com"
+    assert request.extensions["sni_hostname"] == b"api.example.com"
+    assert request.headers["authorization"] == "Bearer EXAMPLE_TOKEN"
+
+
+@pytest.mark.asyncio
+async def test_pinned_transport_leaves_another_host_alone(
+    _recorded_requests: list[Any],
+) -> None:
+    import httpx
+
+    from scoped_mcp.modules.http_proxy import _PinnedHostTransport
+
+    transport = _PinnedHostTransport(host="api.example.com", pinned_ip=_PINNED_IP)
+    async with httpx.AsyncClient(transport=transport) as client:
+        await client.get("https://other.example.com/x")
+    assert _recorded_requests[0].url.host == "other.example.com"
+    assert "sni_hostname" not in _recorded_requests[0].extensions

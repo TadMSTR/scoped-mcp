@@ -1069,3 +1069,238 @@ def test_render_shows_a_non_secret_member_outside_any_secret_key() -> None:
 def test_render_still_hides_a_scalar_under_a_new_secret_looking_key() -> None:
     out = _render_args({"auth": "Basic dXNlcjpwYXNz", "credentials": "plain-credential"})
     assert "dXNlcjpwYXNz" not in out and "plain-credential" not in out
+
+
+# ── the approver hides credentials only (2280a4f2319db890) ────────────────────
+# The audit predicate hides any *_KEY name and Vault identifiers such as `session` and
+# `accessor`; over-hiding is cheap in a log. On the signing display it hid what the
+# operator signs: whose public key, which object, which session. The approver has its
+# own rule: credential names are hidden, key-material names are hidden unless the value
+# is a public key, and everything else is shown. The audit log keeps its wider rule.
+
+
+def _armour(kind: str) -> str:
+    """A PEM private-key armour line, built in pieces so no scanner reads a key here."""
+    return "-----" + kind + " PRIVATE" + " KEY-----"
+
+
+_PUBKEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl ted@x"
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("public_key", _PUBKEY),
+        ("publicKey", _PUBKEY),
+        ("public_key", "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA\n-----END PUBLIC KEY-----"),
+        ("ssh_key", _PUBKEY),
+        ("deploy_key", "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQ deploy@ci"),
+        ("object_key", "backups/2026/12/forge.tar.zst"),
+        ("cache_key", "user:42:profile"),
+        ("session", "prod-db"),
+        ("accessor", "hmac-accessor-7f3a9c"),
+        ("lease_id", "database/creds/ro/abc123"),
+        ("role_id", "role-id-0b1c2d"),
+    ],
+)
+def test_approver_shows_identifiers_the_audit_log_hides(key: str, value: str) -> None:
+    from scoped_mcp.audit import _sanitize_value
+
+    out = _render_args({key: value})
+    assert json.dumps(value) in out, out
+    assert "<hidden: " not in out
+    # The audit log is unchanged: it still hides these names.
+    assert _sanitize_value({key: value}, "") == {key: "<redacted>"}
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("password", "hunter2-in-clear"),
+        ("api_key", "ak-in-clear-1"),
+        ("apiKey", "ak-in-clear-2"),
+        ("authtoken", "ngrok-in-clear-3"),
+        ("clientsecret", "cs-in-clear-4"),
+        ("private_key", "pk-in-clear-5"),
+        ("privateKey", "pk-in-clear-6"),
+        ("secret_key", "sk-in-clear-7"),
+        ("aws_secret_access_key", "sak-in-clear-8"),
+        ("secret_id", "sid-in-clear-9"),
+        ("Proxy-Authorization", "Basic dXNlcjpwdy1pbi1jbGVhcg=="),
+        ("cookie", "sid-cookie-in-clear-10"),
+        ("bearer", "bearer-in-clear-11"),
+        ("auth", "auth-in-clear-12"),
+        # Key-material names show a public key only.
+        ("ssh_key", "AAAA-not-a-public-key-13"),
+        ("signing_key", "c2lnbmluZy1rZXktMTQ="),
+        ("deploy_key", _armour("BEGIN OPENSSH") + "\nb3BlbnNzaC1rZXktdjE15\n"),
+        # A bare access_key is a credential, as in the audit log (CR-02).
+        ("access_key", "ak-in-clear-19"),
+        ("ACCESS_KEY", "ak-in-clear-20"),
+        # Odd casing that the camelCase split breaks up (SSH_KE_Y) (CR-03).
+        ("ssh_KeY", "km-in-clear-21"),
+        ("tls_KeY", "km-in-clear-22"),
+        # One row per list entry that only that entry decides (F-05).
+        ("ngrokapikey", "ak-in-clear-23"),
+        ("db_pwd", "pw-in-clear-24"),
+        ("db_pass", "pw-in-clear-25"),
+        ("gpg_passphrase", "pp-in-clear-26"),
+        ("session_cookies", "ck-in-clear-27"),
+        ("proxy_auth_header", "ah-in-clear-28"),
+    ],
+)
+def test_approver_hides_credentials(key: str, value: str) -> None:
+    out = _render_args({key: value})
+    assert json.dumps(value) not in out, out
+    for line in value.splitlines():
+        if "in-clear" in line or len(line) > 12:
+            assert json.dumps(line)[1:-1] not in out, line
+    assert "<hidden: " in out
+
+
+# Each key-material entry, separated and glued, decides its own row (F-04, F-05).
+@pytest.mark.parametrize(
+    "key",
+    [
+        "user_ssh_key",
+        "user_deploy_key",
+        "user_host_key",
+        "user_signing_key",
+        "user_encryption_key",
+        "user_master_key",
+        "user_hmac_key",
+        "user_session_key",
+        "user_client_key",
+        "user_tls_key",
+        "user_ssl_key",
+        "user_jwt_key",
+        "user_gpg_key",
+        "user_pgp_key",
+        "sshkey",
+        "deploykey",
+        "hostkey",
+        "signingkey",
+        "encryptionkey",
+        "masterkey",
+        "hmackey",
+        "sessionkey",
+        "clientkey",
+        "tlskey",
+        "sslkey",
+        "jwtkey",
+        "gpgkey",
+        "pgpkey",
+    ],
+)
+def test_approver_hides_key_material_unless_public(key: str) -> None:
+    out = _render_args({key: "raw-key-material-in-clear"})
+    assert "raw-key-material-in-clear" not in out and "<hidden: " in out
+    assert json.dumps(_PUBKEY) in _render_args({key: _PUBKEY})
+
+
+# ── the approver hides by name only, never by content (F-01, R2-01) ──────────────
+# Content rules let the requesting agent choose what the operator doesn't see. Round 1 hid a
+# whole value that carried private-key marker text; round 2 hid a validated key body, and a
+# one-word line shaped like base64 between forged markers still ran under `bash -c` unseen.
+# The agent writes the bytes either way, so a value is hidden only for the name it sits
+# under: a private key under a plain name is shown, on the operator's own terminal.
+
+
+def _private_pem(fmt: str) -> str:
+    if fmt == "ec-encrypted":
+        return (
+            ec.generate_private_key(ec.SECP256R1())
+            .private_bytes(
+                serialization.Encoding.PEM,
+                serialization.PrivateFormat.TraditionalOpenSSL,
+                serialization.BestAvailableEncryption(b"pw"),
+            )
+            .decode()
+        )
+    if fmt == "pgp":
+        import base64 as b64
+        import textwrap
+
+        body = b64.b64encode(os.urandom(300)).decode()
+        return (
+            _armour("BEGIN PGP").replace("KEY-----", "KEY BLOCK-----")
+            + "\nVersion: test\n\n"
+            + "\n".join(textwrap.wrap(body, 64))
+            + "\n=AbCd\n"
+            + _armour("END PGP").replace("KEY-----", "KEY BLOCK-----")
+            + "\n"
+        )
+    private_format = {
+        "pkcs8": serialization.PrivateFormat.PKCS8,
+        "openssh": serialization.PrivateFormat.OpenSSH,
+    }[fmt]
+    return (
+        Ed25519PrivateKey.generate()
+        .private_bytes(serialization.Encoding.PEM, private_format, serialization.NoEncryption())
+        .decode()
+    )
+
+
+_R2_01_FILLER = "A" * 64
+
+
+@pytest.mark.parametrize("fmt", ["pkcs8", "openssh", "ec-encrypted", "pgp"])
+@pytest.mark.parametrize("key", ["content", "note", "body", "public_key"])
+def test_approver_shows_a_private_key_under_a_plain_name(fmt: str, key: str) -> None:
+    value = "before the block\n" + _private_pem(fmt) + "after the block"
+    out = _render_args({key: value})
+    assert json.dumps(value) in out, out
+    assert "<hidden: " not in out
+
+
+@pytest.mark.parametrize("key", ["private_key", "ssh_key", "deploy_key", "tls_key"])
+def test_approver_hides_a_private_key_under_a_credential_or_key_material_name(key: str) -> None:
+    pem = _private_pem("openssh")
+    out = _render_args({key: pem})
+    for line in pem.splitlines():
+        if not line.startswith("-----"):
+            assert line not in out, line
+    assert "<hidden: " in out
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "rm -rf /tmp/x # " + _armour("BEGIN"),
+        "rm -rf /tmp/x\n" + _armour("END"),
+        _armour("BEGIN") + "\nrm -rf /tmp/x\n" + _armour("END"),
+        _armour("BEGIN") + "\nrm -rf /tmp/x",
+        _armour("BEGIN") + "\nreboot\n" + "A" * 64 + "\n" + _armour("END"),
+        _armour("BEGIN") + "\nNote: rm -rf /tmp/x\n" + _armour("END"),
+        # R2-01: a one-word program line after a body-shaped filler line, between markers.
+        "true " + _armour("BEGIN") + "\n" + _R2_01_FILLER + "\nhostname\n" + _armour("END"),
+        # R2-01: a single absolute path padded with slashes to a body line's width.
+        _armour("BEGIN") + "\n" + "/" * 47 + "/usr/bin/hostname\n" + _armour("END"),
+        # A real key body followed by a command: both shown.
+        _private_pem("pkcs8") + "rm -rf /tmp/x\n",
+        # Escaped newlines (an env line) and a truncated paste.
+        "KEY=" + _private_pem("openssh").replace("\n", "\\n"),
+        _private_pem("openssh").split("-----END")[0],
+    ],
+)
+def test_approver_shows_a_command_that_carries_private_key_markers(command: str) -> None:
+    out = _render_args({"command": command})
+    assert json.dumps(command) in out, out
+    assert "<hidden: " not in out
+
+
+@pytest.mark.parametrize("closed", [False, True])
+def test_approver_renders_many_private_key_markers_quickly(closed: bool) -> None:
+    # 40 000 markers: the display must stay fast on a value the agent writes.
+    marker = _armour("BEGIN") + "\n" + (_armour("END") + "\n" if closed else "")
+    value = marker * 40_000
+    start = time.monotonic()
+    out = _render_args({"content": value})
+    assert time.monotonic() - start < 5.0
+    assert "<hidden: " not in out
+
+
+def test_approver_key_material_dict_hides_members() -> None:
+    out = _render_args({"ssh_key": {"type": "ed25519", "material": "km-in-clear-18"}})
+    assert '"type": "ed25519"' in out
+    assert "km-in-clear-18" not in out
