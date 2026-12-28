@@ -1198,11 +1198,12 @@ def test_approver_hides_key_material_unless_public(key: str) -> None:
     assert json.dumps(_PUBKEY) in _render_args({key: _PUBKEY})
 
 
-# ── a private-key block hides its encoded body only (F-01) ───────────────────────
-# A marker anywhere in a value used to hide the whole value under any name, so an agent
-# could keep a command off the signing screen by adding the marker text to it. Now only a
-# block's encoded body is hidden, and only when it is one: base64 lines with no space,
-# every line but the last at least 60 characters, 44 or more in all, decodable.
+# ── the approver hides by name only, never by content (F-01, R2-01) ──────────────
+# Content rules let the requesting agent choose what the operator doesn't see. Round 1 hid a
+# whole value that carried private-key marker text; round 2 hid a validated key body, and a
+# one-word line shaped like base64 between forged markers still ran under `bash -c` unseen.
+# The agent writes the bytes either way, so a value is hidden only for the name it sits
+# under: a private key under a plain name is shown, on the operator's own terminal.
 
 
 def _private_pem(fmt: str) -> str:
@@ -1240,43 +1241,25 @@ def _private_pem(fmt: str) -> str:
     )
 
 
-def _body_lines(pem: str) -> list[str]:
-    return [
-        line
-        for line in pem.splitlines()
-        if line and not line.startswith("-----") and ":" not in line and not line.startswith("=")
-    ]
+_R2_01_FILLER = "A" * 64
 
 
 @pytest.mark.parametrize("fmt", ["pkcs8", "openssh", "ec-encrypted", "pgp"])
-@pytest.mark.parametrize("key", ["content", "public_key", "note"])
-def test_approver_hides_a_private_key_body_and_shows_the_rest(fmt: str, key: str) -> None:
-    pem = _private_pem(fmt)
-    out = _render_args({key: "before the block\n" + pem + "after the block"})
-    for line in _body_lines(pem):
-        assert line not in out, line
-    assert "before the block" in out and "after the block" in out
-    for line in pem.splitlines():
-        if line.startswith("-----") or ":" in line:
-            assert line in out, line  # BEGIN, END and armour headers are shown
-    assert out.count("<hidden: ") == 1
+@pytest.mark.parametrize("key", ["content", "note", "body", "public_key"])
+def test_approver_shows_a_private_key_under_a_plain_name(fmt: str, key: str) -> None:
+    value = "before the block\n" + _private_pem(fmt) + "after the block"
+    out = _render_args({key: value})
+    assert json.dumps(value) in out, out
+    assert "<hidden: " not in out
 
 
-@pytest.mark.parametrize("fmt", ["pkcs8", "openssh"])
-def test_approver_hides_a_private_key_body_written_with_escaped_newlines(fmt: str) -> None:
-    pem = _private_pem(fmt)
-    out = _render_args({"env_line": "KEY=" + pem.replace("\n", "\\n")})
-    for line in _body_lines(pem):
-        assert line not in out, line
-    assert "<hidden: " in out
-
-
-def test_approver_hides_a_truncated_private_key_body() -> None:
+@pytest.mark.parametrize("key", ["private_key", "ssh_key", "deploy_key", "tls_key"])
+def test_approver_hides_a_private_key_under_a_credential_or_key_material_name(key: str) -> None:
     pem = _private_pem("openssh")
-    truncated = pem.split("-----END")[0]
-    out = _render_args({"content": truncated})
-    for line in _body_lines(pem):
-        assert line not in out, line
+    out = _render_args({key: pem})
+    for line in pem.splitlines():
+        if not line.startswith("-----"):
+            assert line not in out, line
     assert "<hidden: " in out
 
 
@@ -1288,13 +1271,16 @@ def test_approver_hides_a_truncated_private_key_body() -> None:
         _armour("BEGIN") + "\nrm -rf /tmp/x\n" + _armour("END"),
         _armour("BEGIN") + "\nrm -rf /tmp/x",
         _armour("BEGIN") + "\nreboot\n" + "A" * 64 + "\n" + _armour("END"),
-        _armour("BEGIN") + "\nreboot\n",
         _armour("BEGIN") + "\nNote: rm -rf /tmp/x\n" + _armour("END"),
-        _armour("BEGIN") + "\n" + "A" * 40 + "\n" + _armour("END"),
-        # Decodable (68 characters), but a short line before the last: the line rule alone.
-        _armour("BEGIN") + "\nreboot\n" + "A" * 62 + "\n" + _armour("END"),
-        # One line, long enough, base64 characters, not decodable: the decode rule alone.
-        _armour("BEGIN") + "\n" + "A" * 45 + "\n" + _armour("END"),
+        # R2-01: a one-word program line after a body-shaped filler line, between markers.
+        "true " + _armour("BEGIN") + "\n" + _R2_01_FILLER + "\nhostname\n" + _armour("END"),
+        # R2-01: a single absolute path padded with slashes to a body line's width.
+        _armour("BEGIN") + "\n" + "/" * 47 + "/usr/bin/hostname\n" + _armour("END"),
+        # A real key body followed by a command: both shown.
+        _private_pem("pkcs8") + "rm -rf /tmp/x\n",
+        # Escaped newlines (an env line) and a truncated paste.
+        "KEY=" + _private_pem("openssh").replace("\n", "\\n"),
+        _private_pem("openssh").split("-----END")[0],
     ],
 )
 def test_approver_shows_a_command_that_carries_private_key_markers(command: str) -> None:
@@ -1304,8 +1290,8 @@ def test_approver_shows_a_command_that_carries_private_key_markers(command: str)
 
 
 @pytest.mark.parametrize("closed", [False, True])
-def test_approver_private_key_scan_is_linear_in_the_markers(closed: bool) -> None:
-    # 40 000 markers: one scan to the end of the value per marker would take minutes.
+def test_approver_renders_many_private_key_markers_quickly(closed: bool) -> None:
+    # 40 000 markers: the display must stay fast on a value the agent writes.
     marker = _armour("BEGIN") + "\n" + (_armour("END") + "\n" if closed else "")
     value = marker * 40_000
     start = time.monotonic()

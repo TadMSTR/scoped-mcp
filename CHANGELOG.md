@@ -27,11 +27,9 @@ a module whose startup fails staying live.
   audit log hides but that say what is being signed are now shown: `public_key`,
   `object_key`, `cache_key`, `session`, `accessor`, `lease_id`, `role_id`. A key-material
   name (`ssh_key`, `deploy_key`, `signing_key`, …, glued forms such as `sshkey` included)
-  is shown only when its value is a public key. Under any name, the encoded body of a PEM
-  or PGP private-key block is hidden, and only that: its BEGIN and END lines, armour
-  headers and the text around it are shown, and so is any text between a BEGIN and an END
-  line that is not a key body (base64 lines with no space, every line but the last at least
-  60 characters, 44 or more in all, decodable), so marker text cannot hide a command. The
+  is shown only when its value is a public key. Nothing is hidden for its content: a
+  private key under a name outside those lists (`content`, `note`) is shown on the
+  operator's terminal, and private-key marker text cannot hide any part of a command. The
   audit log and the stored HITL summary are unchanged apart from the names below.
 
 ### Fixed

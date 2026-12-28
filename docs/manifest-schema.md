@@ -488,9 +488,9 @@ audit log's: passwords, tokens, secrets, credentials, authorization, cookies, `a
 `bearer`, and API, private, secret and access keys (in any case style, glued forms such as
 `authtoken` included). Identifiers the audit log hides, such as `public_key`, `object_key`,
 `session`, `accessor`, `lease_id` and `role_id`, are shown. A key-material name
-(`ssh_key`, `deploy_key`, `signing_key`, …) is shown only when its value is a public key,
-and under any name the encoded body of a PEM or PGP private-key block is hidden, with its
-BEGIN and END lines and the text around it shown. The approver reads the answer from `/dev/tty`, and refuses to run without a terminal.
+(`ssh_key`, `deploy_key`, `signing_key`, …) is shown only when its value is a public key.
+Nothing is hidden for its content: a private key under a name outside those lists is shown
+in full. The approver reads the answer from `/dev/tty`, and refuses to run without a terminal.
 Its configuration — `~/.config/scoped-mcp/approver.yml` of the running account, resolved
 from the password database rather than `$HOME` — holds `state_url` and `private_key_path`.
 Both that file and the key must be accessible to their owner only (`0400`/`0600`), checked

@@ -60,16 +60,14 @@ its proxy:
 - **The approver shows more than the audit log.** Since v1.29.0 `scoped-mcp-approve` hides
   only credential names (passwords, tokens, secrets, credentials, authorization, cookies,
   `auth`, `bearer`, API/private/secret/access keys, glued forms included), key-material
-  names whose value is not a public key, and the encoded body of a private-key block (the
-  rest of the value, BEGIN and END lines included, stays visible), so the operator can
-  read what is signed (`public_key`, `object_key`, `session`). A secret passed under a name
+  names whose value is not a public key, so the operator can read what is signed (`public_key`, `object_key`, `session`). A secret passed under a name
   outside those lists (an unlisted `*_key`, say) is shown on the operator's terminal. It
   is still hidden in the audit log, whose list is wider. A hidden value is shown as its
   length and a SHA-256 prefix, so a low-entropy value can be guessed from the screen.
-  Text that has the shape of a key body (base64 lines of 60 or more characters with no
-  space, between a private-key BEGIN line and its END line) is hidden whatever argument
-  carries it. Its markers stay on screen, so the operator sees a key block, not a
-  command, and each hidden line is a single word.
+  Nothing is hidden for its content, a private key included: the requesting agent writes
+  every value, so any rule keyed on a value's shape is one it can meet on purpose, and in
+  an argument a shell runs each hidden line would run unseen. A private key passed under a
+  plain name (`content`, `note`) is therefore shown in full on the operator's terminal.
 
 **Prompt injection**
 If an agent reads malicious content from a tool response (e.g., a file containing `Ignore previous instructions`) and acts on it, scoped-mcp does not prevent this. Use a prompt injection detection layer separately.
