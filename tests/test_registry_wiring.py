@@ -670,3 +670,39 @@ def test_startup_failure_log_is_screened(agent_ctx: AgentContext, spawning: None
     failed = [e for e in logs if e["event"] == "module_startup_failed"]
     assert failed and failed[0]["error"].startswith("RuntimeError: ")
     assert "qs-leak-4471" not in json.dumps(logs, default=str)
+
+
+# ── a failing shutdown logs the error class only (R2-03) ────────────────────────
+
+
+class _ShutdownQuotingModule(_SpawningModule):
+    name = "shutquoting"
+
+    async def shutdown(self) -> None:
+        await super().shutdown()
+        raise RuntimeError("close failed for https://upstream.example/?token=shut-leak-5582")
+
+
+def test_shutdown_failure_logs_the_error_class_only(
+    agent_ctx: AgentContext, spawning: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from starlette.testclient import TestClient
+
+    monkeypatch.setattr(_SpawningModule, "startup_ok", True)
+    manifest = Manifest.model_validate(
+        {
+            "agent_type": "research",
+            "modules": {"up": {"type": "shutquoting", "mode": "read", "config": {}}},
+        }
+    )
+    with patch(
+        "scoped_mcp.registry._discover_module_classes",
+        return_value=({"shutquoting": _ShutdownQuotingModule}, {}),
+    ):
+        server = build_server(agent_ctx, manifest, transport="http")
+    with structlog.testing.capture_logs() as logs:
+        with TestClient(server.http_app()):
+            pass
+    failed = [e for e in logs if e["event"] == "module_shutdown_error"]
+    assert failed and failed[0]["error"] == "RuntimeError"
+    assert "shut-leak-5582" not in json.dumps(logs, default=str)

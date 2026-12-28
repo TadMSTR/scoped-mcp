@@ -275,7 +275,9 @@ def _redact_module_errors(module_health: dict) -> dict:
     message already screened for the agent by ``_health_error``. Screening is not
     removal: it can still embed upstream text the filter let through. Anything written
     to a file or pushed to an alert gets the type half only; the screened string goes to
-    the authenticated status tool and the ops log.
+    the authenticated status tool and the ops log's ``module_startup_failed`` line. The
+    ops log's ``module_init_failed`` and ``module_import_failed`` lines keep the raw
+    exception text, for diagnosis (``test_ops_log_keeps_the_full_detail``).
 
     Entries without an ``error`` pass through unchanged, so a ``running`` module
     is untouched.
