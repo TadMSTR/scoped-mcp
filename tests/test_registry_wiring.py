@@ -9,6 +9,7 @@ Each test here calls a tool through the server, not on the module instance.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import time
 from typing import Any, ClassVar
 from unittest.mock import patch
@@ -495,3 +496,97 @@ async def test_lifespan_starts_vault_renewal_and_reports_health_edges(
         assert sent[-1][0] == "vault_credentials_recovered"
 
     assert source.closed
+
+
+# ── a module whose startup() fails is shut down and unregistered (598db27b8b4fd421) ──
+# The lifespan used to mark it failed_startup and leave the instance in `started`, its
+# tools dispatchable. On a stdio mcp_proxy an agent call then respawned the upstream on
+# the old instance, and the healer built a second one: two live upstreams, the first
+# never shut down until the process exited.
+
+
+class _SpawningModule(_WiringModule):
+    """Stands in for a stdio proxy: an upstream "process" per instance, counted."""
+
+    name = "spawning"
+    startup_ok: ClassVar[bool] = False
+    live: ClassVar[set[int]] = set()
+    shutdowns: ClassVar[int] = 0
+
+    def __init__(self, agent_ctx: Any, credentials: dict, config: dict) -> None:
+        super().__init__(agent_ctx, credentials, config)
+        self._upstream: int | None = None
+
+    def _spawn(self) -> None:
+        if self._upstream is None:
+            self._upstream = id(self)
+            type(self).live.add(self._upstream)
+
+    async def startup(self) -> None:
+        self._spawn()
+        if not type(self).startup_ok:
+            # The upstream died during the handshake: not running, nothing to keep.
+            type(self).live.discard(self._upstream)
+            self._upstream = None
+            raise ConnectionResetError("upstream exited during initialize")
+
+    async def shutdown(self) -> None:
+        type(self).shutdowns += 1
+        if self._upstream is not None:
+            type(self).live.discard(self._upstream)
+            self._upstream = None
+
+    @tool(mode="read")
+    async def call(self, body: str = "") -> str:
+        self._spawn()  # _reconnect_persistent: a call with no client spawns one
+        return "called"
+
+
+@pytest.fixture
+def spawning(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(_SpawningModule, "startup_ok", False)
+    monkeypatch.setattr(_SpawningModule, "live", set())
+    monkeypatch.setattr(_SpawningModule, "shutdowns", 0)
+
+
+def test_failed_startup_module_leaves_one_upstream_after_a_call_and_a_heal(
+    agent_ctx: AgentContext, fast_selfheal: None, spawning: None
+) -> None:
+    from starlette.testclient import TestClient
+
+    manifest = Manifest.model_validate(
+        {
+            "agent_type": "research",
+            "modules": {"up": {"type": "spawning", "mode": "read", "config": {}}},
+        }
+    )
+    with patch(
+        "scoped_mcp.registry._discover_module_classes",
+        return_value=({"spawning": _SpawningModule}, {}),
+    ):
+        server = build_server(agent_ctx, manifest, transport="http")
+
+    with TestClient(server.http_app()) as client:
+        assert client.get("/health").status_code != 200
+        shutdowns_after_startup = _SpawningModule.shutdowns
+        names_while_failed = {t.name for t in client.portal.call(server.list_tools)}
+        # An agent call while the module is failed (FastMCP answers an unknown tool).
+        with contextlib.suppress(Exception):
+            client.portal.call(server.call_tool, "up_call", {})
+
+        _SpawningModule.startup_ok = True
+        deadline = time.monotonic() + 15.0
+        while client.get("/health").status_code != 200:
+            if time.monotonic() > deadline:
+                pytest.fail("spawning module never recovered")
+            time.sleep(0.05)
+        assert _text(client.portal.call(server.call_tool, "up_call", {})) == "called"
+        assert len(_SpawningModule.live) == 1, "a failed instance kept an upstream alive"
+
+        # The failed instance was shut down at once, and its tool was gone until the heal.
+        assert shutdowns_after_startup == 1
+        assert "up_call" not in names_while_failed
+
+    # Process exit shuts the recovered instance down; the failed one is not shut twice.
+    assert _SpawningModule.live == set()
+    assert _SpawningModule.shutdowns == 2
