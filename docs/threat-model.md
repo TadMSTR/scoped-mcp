@@ -57,6 +57,14 @@ its proxy:
   more. Restarting the proxy is itself the process-substitution route above.
 - **`signing.mode: observe`** accepts unsigned tokens by design. It is a rollout step, not
   a security setting.
+- **The approver shows more than the audit log.** Since v1.29.0 `scoped-mcp-approve` hides
+  only credential names (passwords, tokens, secrets, credentials, authorization, cookies,
+  `auth`, `bearer`, API/private/secret/access keys, glued forms included), key-material
+  names whose value is not a public key, and PEM private-key blocks, so the operator can
+  read what is signed (`public_key`, `object_key`, `session`). A secret passed under a name
+  outside those lists (an unlisted `*_key`, say) is shown on the operator's terminal. It
+  is still hidden in the audit log, whose list is wider. A hidden value is shown as its
+  length and a SHA-256 prefix, so a low-entropy value can be guessed from the screen.
 
 **Prompt injection**
 If an agent reads malicious content from a tool response (e.g., a file containing `Ignore previous instructions`) and acts on it, scoped-mcp does not prevent this. Use a prompt injection detection layer separately.

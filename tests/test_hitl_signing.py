@@ -1078,6 +1078,12 @@ def test_render_still_hides_a_scalar_under_a_new_secret_looking_key() -> None:
 # own rule: credential names are hidden, key-material names are hidden unless the value
 # is a public key, and everything else is shown. The audit log keeps its wider rule.
 
+
+def _armour(kind: str) -> str:
+    """A PEM private-key armour line, built in pieces so no scanner reads a key here."""
+    return "-----" + kind + " PRIVATE" + " KEY-----"
+
+
 _PUBKEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl ted@x"
 
 
@@ -1127,13 +1133,13 @@ def test_approver_shows_identifiers_the_audit_log_hides(key: str, value: str) ->
         # Key-material names show a public key only.
         ("ssh_key", "AAAA-not-a-public-key-13"),
         ("signing_key", "c2lnbmluZy1rZXktMTQ="),
-        ("deploy_key", "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjE15\n"),
+        ("deploy_key", _armour("BEGIN OPENSSH") + "\nb3BlbnNzaC1rZXktdjE15\n"),
         # A private key block is hidden under any name.
         (
             "content",
-            "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEI16\n-----END PRIVATE KEY-----",
+            _armour("BEGIN") + "\nMC4CAQAwBQYDK2VwBCIEI16\n" + _armour("END"),
         ),
-        ("public_key", "ssh-ed25519 AAAA\n-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA17\n"),
+        ("public_key", "ssh-ed25519 AAAA\n" + _armour("BEGIN OPENSSH") + "\nAAAA17\n"),
     ],
 )
 def test_approver_hides_credentials(key: str, value: str) -> None:
