@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from pathlib import Path
 from typing import Any
 
@@ -110,39 +111,89 @@ def _from_file(
 
     _check_secrets_file_permissions(path, strict_permissions=strict_permissions)
 
-    try:
-        raw: Any = yaml.safe_load(path.read_text())
-    except yaml.YAMLError as e:
-        # Never PyYAML's text: it quotes the offending line, which can hold a secret, and
-        # this message reaches the ops log and scoped_mcp_status. The class and the
-        # position are enough to find the mistake. `from None` keeps the quoting
-        # exception off the chain too.
-        mark = getattr(e, "problem_mark", None) or getattr(e, "context_mark", None)
-        where = f" at line {mark.line + 1}, column {mark.column + 1}" if mark else ""
-        raise CredentialError(
-            f"Failed to parse secrets file '{file_path}': {type(e).__name__}{where}"
-        ) from None
+    raw = _load_secrets_file(path, file_path)
 
     if not isinstance(raw, dict):
+        del raw  # the whole file, if it is a bare scalar: keep it off the traceback
         raise CredentialError(f"Secrets file '{file_path}' must be a YAML mapping at the top level")
 
     result: dict[str, str] = {}
     missing: list[str] = []
 
     for key in required_keys:
-        if key not in raw:
+        value = _value_text(raw.get(key))
+        if value is None:
             missing.append(key)
         else:
-            result[key] = str(raw[key])
-
-    if missing:
-        raise CredentialError(f"Missing credential key(s) in '{file_path}': {', '.join(missing)}")
+            result[key] = value
 
     for key in optional_keys or []:
-        if key in raw:
-            result[key] = str(raw[key])
+        value = _value_text(raw.get(key))
+        if value is not None:
+            result[key] = value
+
+    if missing:
+        # Every value read so far would sit in this frame's locals, which the raised
+        # error's traceback references. Drop them before raising.
+        del raw, result, value
+        raise CredentialError(f"Missing credential key(s) in '{file_path}': {', '.join(missing)}")
 
     return result
+
+
+class _SecretsLoader(yaml.BaseLoader):
+    """Every value is the string the operator wrote, or None for an empty or null one.
+
+    SafeLoader's YAML 1.1 typing rewrote secrets (``01234567`` read as octal, ``yes`` as
+    True, ``0x1F`` as 31) and turned an empty value into the credential "None", and a
+    tagged scalar (``!!int <secret>``) raised a ValueError or KeyError quoting the value
+    (#1892 (id 1975)). BaseLoader resolves no tag: an explicit one falls back to the plain
+    string. Only null is resolved, so ``KEY:`` and ``KEY: ~`` read as missing, while
+    ``KEY: "null"`` is the string.
+    """
+
+
+_SecretsLoader.add_implicit_resolver(
+    "tag:yaml.org,2002:null",
+    re.compile(r"^(?:~|null|Null|NULL|)$"),
+    ["~", "n", "N", ""],
+)
+_SecretsLoader.add_constructor("tag:yaml.org,2002:null", lambda loader, node: None)
+
+
+def _value_text(value: Any) -> str | None:
+    """The credential text, or None when the key is absent, empty or null."""
+    if value is None:
+        return None
+    text = value if isinstance(value, str) else str(value)
+    return text or None
+
+
+def _load_secrets_file(path: Path, file_path: str) -> Any:
+    """Parse the secrets file, reducing any failure to its class and position.
+
+    Never the exception's text: PyYAML's quotes the offending line, and a constructor or
+    decode error can quote the value. This message reaches the ops log and
+    scoped_mcp_status before any secrets-file value is in the redaction set. Nothing
+    raised here can reach the file either: the error is raised outside the handler, so
+    it has no ``__context__``, and no local of this frame holds the text or a Mark (whose
+    ``buffer`` is the whole document).
+    """
+    failure: str | None = None
+    try:
+        return yaml.load(path.read_text(), Loader=_SecretsLoader)
+    except Exception as e:
+        failure = _parse_failure(e)
+    raise CredentialError(f"Failed to parse secrets file '{file_path}': {failure}")
+
+
+def _parse_failure(exc: BaseException) -> str:
+    mark = getattr(exc, "problem_mark", None) or getattr(exc, "context_mark", None)
+    line = getattr(mark, "line", None)
+    column = getattr(mark, "column", None)
+    if isinstance(line, int) and isinstance(column, int):
+        return f"{type(exc).__name__} at line {line + 1}, column {column + 1}"
+    return type(exc).__name__
 
 
 def _check_secrets_file_permissions(path: Path, strict_permissions: bool) -> None:

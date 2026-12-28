@@ -190,3 +190,111 @@ def test_file_optional_key_absent_does_not_raise(tmp_path: object) -> None:
         "file", ["REQUIRED_KEY"], file_path=path, optional_keys=["OPTIONAL_KEY"]
     )
     assert result == {"REQUIRED_KEY": "a"}
+
+
+# ── Secrets-file parsing keeps every value off the error (#1892 (id 1975)) ──────────
+# 1782faa1547bc521: a tagged scalar (!!int/!!float/!!bool) raised a ValueError or KeyError
+# quoting the value, and the parse error's Mark kept the whole file reachable from the
+# raised CredentialError. b43e9d8a337baac2: YAML 1.1 typing changed the operator's string.
+# 017ba97acd662c67: nothing pinned that the parser's exception stays off the chain.
+
+_SECRET = "s3cr3t-Opaque-Value-9137"
+
+
+def _assert_nothing_reachable(err: BaseException, secret: str = _SECRET) -> None:
+    """The secret is in no part of the error a reporter could render."""
+    import traceback
+
+    assert secret not in str(err)
+    assert err.__cause__ is None
+    assert err.__context__ is None, repr(err.__context__)
+    for frame, _lineno in traceback.walk_tb(err.__traceback__):
+        for name, value in frame.f_locals.items():
+            assert secret not in repr(value), f"frame local {name!r} holds the secret"
+            buffer = getattr(value, "buffer", None)
+            assert secret not in str(buffer or ""), f"frame local {name!r} holds the file"
+
+
+@pytest.mark.parametrize("tag", ["!!int", "!!float", "!!bool"])
+def test_file_tagged_scalar_is_the_string_written(tmp_path: object, tag: str) -> None:
+    path = _write_creds_file(tmp_path, f"MY_TOKEN: {tag} {_SECRET}\n")
+    assert resolve_credentials("file", ["MY_TOKEN"], file_path=path) == {"MY_TOKEN": _SECRET}
+
+
+def test_file_parse_error_names_class_and_position_only(tmp_path: object) -> None:
+    path = _write_creds_file(tmp_path, f'MY_TOKEN: {_SECRET}\nBROKEN: "unterminated\n')
+    with pytest.raises(CredentialError) as info:
+        resolve_credentials("file", ["MY_TOKEN"], file_path=path)
+    assert "ScannerError at line" in str(info.value)
+    _assert_nothing_reachable(info.value)
+
+
+def test_file_loader_exception_of_any_class_is_reduced(
+    tmp_path: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import yaml
+
+    def _quoting_load(*args: object, **kwargs: object) -> object:
+        raise ValueError(f"invalid literal for int() with base 10: '{_SECRET}'")
+
+    monkeypatch.setattr(yaml, "load", _quoting_load)
+    path = _write_creds_file(tmp_path, f"MY_TOKEN: {_SECRET}\n")
+    with pytest.raises(CredentialError, match=r"ValueError$") as info:
+        resolve_credentials("file", ["MY_TOKEN"], file_path=path)
+    _assert_nothing_reachable(info.value)
+
+
+def test_file_undecodable_bytes_are_a_credential_error(tmp_path: object) -> None:
+    from pathlib import Path
+
+    assert isinstance(tmp_path, Path)
+    creds_file = tmp_path / "secrets.yml"
+    creds_file.write_bytes(f"MY_TOKEN: {_SECRET}\xff\n".encode("latin-1"))
+    creds_file.chmod(0o600)
+    with pytest.raises(CredentialError, match="UnicodeDecodeError") as info:
+        resolve_credentials("file", ["MY_TOKEN"], file_path=str(creds_file))
+    _assert_nothing_reachable(info.value)
+
+
+def test_file_missing_key_error_holds_no_other_value(tmp_path: object) -> None:
+    path = _write_creds_file(tmp_path, f"PRESENT_KEY: {_SECRET}\n")
+    with pytest.raises(CredentialError, match="MISSING_KEY") as info:
+        resolve_credentials("file", ["PRESENT_KEY", "MISSING_KEY"], file_path=path)
+    _assert_nothing_reachable(info.value)
+
+
+def test_file_non_mapping_error_holds_no_value(tmp_path: object) -> None:
+    path = _write_creds_file(tmp_path, f"{_SECRET}\n")
+    with pytest.raises(CredentialError, match="mapping") as info:
+        resolve_credentials("file", ["MY_TOKEN"], file_path=path)
+    _assert_nothing_reachable(info.value)
+
+
+@pytest.mark.parametrize(
+    "written",
+    ["01234567", "0x1F", "1:30", "yes", "true", "1e3", "2026-12-28", "2026-12-28 10:00:00"],
+)
+def test_file_value_keeps_the_text_written(tmp_path: object, written: str) -> None:
+    path = _write_creds_file(tmp_path, f"MY_TOKEN: {written}\n")
+    assert resolve_credentials("file", ["MY_TOKEN"], file_path=path) == {"MY_TOKEN": written}
+
+
+@pytest.mark.parametrize("written", ["", "~", "null", "Null", "NULL", '""'])
+def test_file_empty_or_null_required_value_is_missing(tmp_path: object, written: str) -> None:
+    path = _write_creds_file(tmp_path, f"MY_TOKEN: {written}\n")
+    with pytest.raises(CredentialError, match=r"Missing credential key.*MY_TOKEN"):
+        resolve_credentials("file", ["MY_TOKEN"], file_path=path)
+
+
+@pytest.mark.parametrize("written", ["", "~", "null"])
+def test_file_empty_or_null_optional_value_is_omitted(tmp_path: object, written: str) -> None:
+    path = _write_creds_file(tmp_path, f"REQUIRED_KEY: a\nOPTIONAL_KEY: {written}\n")
+    result = resolve_credentials(
+        "file", ["REQUIRED_KEY"], file_path=path, optional_keys=["OPTIONAL_KEY"]
+    )
+    assert result == {"REQUIRED_KEY": "a"}
+
+
+def test_file_quoted_null_is_a_value(tmp_path: object) -> None:
+    path = _write_creds_file(tmp_path, 'MY_TOKEN: "null"\n')
+    assert resolve_credentials("file", ["MY_TOKEN"], file_path=path) == {"MY_TOKEN": "null"}
