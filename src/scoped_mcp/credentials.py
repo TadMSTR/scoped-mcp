@@ -117,6 +117,16 @@ def _from_file(
         del raw  # the whole file, if it is a bare scalar: keep it off the traceback
         raise CredentialError(f"Secrets file '{file_path}' must be a YAML mapping at the top level")
 
+    if "<<" in raw:
+        # The loader doesn't flatten YAML merge keys, so the keys `<<: *anchor` would bring
+        # in are absent: a required one would be reported missing, an optional one dropped
+        # without a word.
+        del raw
+        raise CredentialError(
+            f"Secrets file '{file_path}' uses a YAML merge key (<<), which is not supported: "
+            "write each key out"
+        )
+
     result: dict[str, str] = {}
     missing: list[str] = []
 
@@ -149,7 +159,8 @@ class _SecretsLoader(yaml.BaseLoader):
     tagged scalar (``!!int <secret>``) raised a ValueError or KeyError quoting the value
     (#1892 (id 1975)). BaseLoader resolves no tag: an explicit one falls back to the plain
     string. Only null is resolved, so ``KEY:`` and ``KEY: ~`` read as missing, while
-    ``KEY: "null"`` is the string.
+    ``KEY: "null"`` is the string. Merge keys (``<<``) are not flattened either: _from_file
+    refuses a file that has one.
     """
 
 

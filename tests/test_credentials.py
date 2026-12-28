@@ -211,8 +211,11 @@ def _assert_nothing_reachable(err: BaseException, secret: str = _SECRET) -> None
     for frame, _lineno in traceback.walk_tb(err.__traceback__):
         for name, value in frame.f_locals.items():
             assert secret not in repr(value), f"frame local {name!r} holds the secret"
-            buffer = getattr(value, "buffer", None)
-            assert secret not in str(buffer or ""), f"frame local {name!r} holds the file"
+            # A Mark's repr shows no buffer, and neither does a list of Marks' (F-05).
+            members = value if isinstance(value, list | tuple) else ()
+            for held in (value, *members):
+                buffer = getattr(held, "buffer", None)
+                assert secret not in str(buffer or ""), f"frame local {name!r} holds the file"
 
 
 @pytest.mark.parametrize("tag", ["!!int", "!!float", "!!bool"])
@@ -298,3 +301,25 @@ def test_file_empty_or_null_optional_value_is_omitted(tmp_path: object, written:
 def test_file_quoted_null_is_a_value(tmp_path: object) -> None:
     path = _write_creds_file(tmp_path, 'MY_TOKEN: "null"\n')
     assert resolve_credentials("file", ["MY_TOKEN"], file_path=path) == {"MY_TOKEN": "null"}
+
+
+# ── a YAML merge key is refused, not read as a literal key (F-02, CR-01) ─────────────
+# The loader doesn't flatten `<<`, so the merged keys were absent: a required one was
+# reported missing (naming a key the operator wrote), an optional one dropped silently.
+
+
+@pytest.mark.parametrize("optional", [False, True])
+def test_file_merge_key_is_refused(tmp_path: object, optional: bool) -> None:
+    path = _write_creds_file(tmp_path, f"defaults: &d\n  API_TOKEN: {_SECRET}\n<<: *d\n")
+    required, extra = ([], ["API_TOKEN"]) if optional else (["API_TOKEN"], [])
+    with pytest.raises(CredentialError, match=r"merge key \(<<\), which is not supported") as info:
+        resolve_credentials("file", required, file_path=path, optional_keys=extra)
+    _assert_nothing_reachable(info.value)
+
+
+def test_file_anchor_without_merge_is_read(tmp_path: object) -> None:
+    path = _write_creds_file(tmp_path, f"A_TOKEN: &t {_SECRET}\nB_TOKEN: *t\n")
+    assert resolve_credentials("file", ["A_TOKEN", "B_TOKEN"], file_path=path) == {
+        "A_TOKEN": _SECRET,
+        "B_TOKEN": _SECRET,
+    }
