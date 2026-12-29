@@ -207,7 +207,7 @@ Client `settings.json` for an HTTP agent points at the URL rather than a command
 - Per-agent file — e.g. SQLite gives each agent its own database file at `{db_dir}/agent_{agent_id}.db`
 - Custom — implement `ScopeStrategy` for your backend's isolation model
 
-**Credential Injection** — backend credentials (API keys, DSNs, tokens) loaded once by the proxy process from environment variables or a secrets file. Modules receive credentials through their context — the agent process never sees them.
+**Credential Injection** — backend credentials (API keys, DSNs, tokens) loaded once by the proxy process from environment variables or a secrets file. Modules receive credentials through their context — the agent process never sees them. Since v1.29.0 secrets-file values are read as the text written, with no YAML typing; an empty or null value counts as missing (write `KEY: "null"` for the literal), and a YAML merge key (`<<`) is refused at startup. See [Secrets file format](docs/manifest-schema.md#secrets-file-format).
 
 **Logging** — two structured JSON-L streams:
 
@@ -996,7 +996,7 @@ guarantees. All are off by default; enable per-agent in the manifest:
   signed by an approver key the agent cannot read and verified against the public
   key named in the manifest. The operator signs with **`scoped-mcp-approve <id>`**
   in a terminal: it recomputes the argument hash from the stored arguments,
-  shows them untruncated, unredacted except values under credential names (narrower than the audit log's list, so identifiers such as `public_key` and `session` are shown), and terminal-escaped, and asks `y/N`. Under `enforce`,
+  shows them untruncated, unredacted except values under credential names (narrower than the audit log's list, so identifiers such as `public_key` and `session` are shown; a value is hidden by its name only, never its content), and terminal-escaped, and asks `y/N`. Under `enforce`,
   `scoped_mcp_hitl_confirm` and `POST /hitl/approve` are not registered and
   `scoped-mcp hitl approve` refuses. `observe` verifies and logs but still
   accepts, for rollout; `off` is the default and today's behaviour. See
