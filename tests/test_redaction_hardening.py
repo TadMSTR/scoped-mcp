@@ -1248,6 +1248,7 @@ def test_acronym_boundary_split_alone_makes_the_name_sensitive(name: str, normal
         "https://u:1234?x@h.example",
         "https://u:ab#cd@h.example/p",
         "https://u:a/?b@h.example/",
+        "https://u:a@b/c@h.example/",
         "https://h.example/p?password=a@b",
         "https://h.example/p#frag@x",
     ],
@@ -1259,12 +1260,20 @@ def test_hitl_approver_hides_a_url_with_an_at_after_the_authority(url: str) -> N
     assert _display_value({"auth": {"url": url}}) == {"auth": {"url": _fingerprint(url)}}
 
 
-def test_hitl_approver_still_shows_a_url_whose_only_at_is_the_userinfo() -> None:
+@pytest.mark.parametrize(
+    ("url", "userinfo", "rest"),
+    [
+        ("https://u:p@h.example/x", "u:p", "h.example/x"),
+        ("https://u:p%40ss@h.example/x", "u:p%40ss", "h.example/x"),
+        ("https://u:a@b@h.example/x", "u:a@b", "h.example/x"),
+    ],
+)
+def test_hitl_approver_tags_the_userinfo_before_the_last_authority_at(
+    url: str, userinfo: str, rest: str
+) -> None:
     from scoped_mcp.hitl_approver import _display_location, _part_fingerprint
 
-    assert _display_location("https://u:p@h.example/x") == (
-        f"https://{_part_fingerprint('u:p')}@h.example/x"
-    )
+    assert _display_location(url) == f"https://{_part_fingerprint(userinfo)}@{rest}"
 
 
 # The identity value pattern alone decides these: the key is an identity member, so only

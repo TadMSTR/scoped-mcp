@@ -72,8 +72,9 @@ its proxy:
   credential-named name or block, and no content makes a value hidden. Shown, under a
   credential name: a bool, and a toggle literal (`0`, `1`, and the strings `""`, `0`, `1`,
   `true`, `false`, `yes`, `no`, `y`, `n`, `on`, `off`, `enable(d)`, `disable(d)`, any case,
-  surrounding whitespace ignored). Shown, as a member of a credential-named block (its key
-  compared in any case style):
+  surrounding whitespace ignored). Shown, as a member of a credential-named block (keys
+  compared case-insensitively; the location, scope and identity keys also in their
+  camelCase form, `tokenUrl`):
   - `role`, `type`, `scheme`, `mode`, `username`, `user`: up to 64 of `A-Za-z0-9_.@-`;
   - `url`, `uri`, `endpoint`, `token_url`, `auth_url`, `authorize_url`, `issuer`,
     `redirect_uri`, `host`, `server`: a URL's scheme, host, port and path (userinfo, query
@@ -81,10 +82,11 @@ its proxy:
     (`auth: {"host": "hunter2x"}` is shown);
   - `scope`, `scopes`, `permissions`, `grant_type`, `audience`, `aud`: each scope up to 128
     of `A-Za-z0-9_.:/@*-`;
-  - `role_arn`, `arn`, `region`, `account`, `account_id`, `tenant`, `tenant_id`,
-    `client_id`, `key_id`, `kid`: up to 256 of `A-Za-z0-9_.:/@=+,-`;
-  - `policy`, `policies`: walked as if no credential name were above it, so each of its
-    members is shown unless its own name is a credential (`password: {"policy": {"value":
+  - `role_arn`, `arn`, `policy`, `policies`, `region`, `account`, `account_id`, `tenant`,
+    `tenant_id`, `client_id`, `key_id`, `kid`: a string of up to 256 of
+    `A-Za-z0-9_.:/@=+,-`;
+  - a `policy` or `policies` dict or list: walked as if no credential name were above it,
+    so each of its members is shown unless its own name is a credential (`password: {"policy": {"value":
     "hunter2"}}` shows `hunter2`).
   A member whose own name is a credential (`client_secret`) is hidden whatever its class.
   So a one-character or yes/no password is shown, and so is any secret stored in one of
