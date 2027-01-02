@@ -688,6 +688,21 @@ def test_render_trailer_is_present_and_last():
     assert "WARNING" not in out
 
 
+def test_render_trailer_warns_for_one_long_value_as_well_as_many_lines():
+    # One value of 40,000 characters is a three-line block that still wraps past scrollback.
+    out = hitl_approver.render_request(_rec({"command": "x" * 40_000}))
+    tl = out.rpartition("\n---\n")[2].split("\n")
+    assert tl[0].startswith("WARNING: arguments span 3 lines (") and "--pager" in tl[0]
+
+
+def test_render_trailer_cuts_a_long_tool_name():
+    rec = _rec({"a": 1})
+    rec["tool"] = "t" * 5000
+    tl = hitl_approver.render_request(rec).rpartition("\n---\n")[2].split("\n")
+    tool = next(x for x in tl if x.startswith("tool:"))
+    assert len(tool) <= 160 + len("... (+9999 chars)") and tool.endswith(" chars)")
+
+
 def test_render_trailer_shows_the_real_command_under_padding_not_a_nested_decoy():
     args: dict = {f"pad_{i:05d}": "x" for i in range(20_000)}
     args["command"] = "rm -rf /srv/data"

@@ -21,7 +21,8 @@ and ends with a summary padding can't push off screen. Five test gaps are closed
 - **The approver shows the non-secret members of a credential-named block.** Under
   `auth`, `token`, `credentials` and the like, a location member (`url`, `token_url`,
   `issuer`, `host`, …) is shown as `scheme://host[:port]/path`, with userinfo, query and
-  fragment each replaced by its own digest; a URL with a space, control character,
+  fragment each replaced by a tag keyed per run (no length, so a short password in it can't
+  be guessed from the screen); a URL with a space, control character,
   backslash, percent-encoded host or anything `urlsplit` would rebuild differently stays
   hidden whole. Scope members (`scope`, `scopes`, `permissions`, `audience`, …) and
   identity members (`role_arn`, `client_id`, `region`, `policy`, …) are shown when their
@@ -32,7 +33,7 @@ and ends with a summary padding can't push off screen. Five test gaps are closed
 - **A summary after the arguments, right above `Approve? [y/N]`** (994261aba3a0e4ee): the
   tool, the arguments' line count, top-level key count and SHA-256 prefix, and up to 20
   top-level keys with their values (nested keys never appear there), each line cut at 160
-  columns. Above 200 lines it opens with a warning. The arguments above it are still shown
+  columns. Above 200 lines or 32,000 characters it opens with a warning. The arguments above it are still shown
   whole.
 - **`scoped-mcp-approve --pager`** shows the whole rendering in `less` before the prompt,
   with `LESSSECURE=1` (no shell escape, editor or log file) and a fixed environment.

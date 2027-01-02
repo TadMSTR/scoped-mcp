@@ -28,7 +28,8 @@ What it does on approve:
    by member, and every scalar below it is hidden too unless it is a toggle literal, or
    its own key is a plain one such as ``role`` (a short string with no space or colon), a
    location (``url``, ``token_url``: scheme, host and path shown, userinfo, query and
-   fragment fingerprinted), a scope or an identity/policy name such as ``role_arn``),
+   fragment each a tag keyed per run, with no length), a scope or an identity/policy name
+   such as ``role_arn``),
    and every control or non-ASCII character
    escaped so the text cannot redraw the terminal. After the arguments comes a short
    summary (tool, size, digest, the top-level values, each line cut at 160 columns), so
@@ -56,6 +57,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import hashlib
+import hmac
 import json
 import os
 import pwd
@@ -144,6 +146,18 @@ def _fingerprint(value: Any) -> str:
     canonical = json.dumps(value, sort_keys=True, default=str)
     digest = hashlib.sha256(canonical.encode()).hexdigest()[:12]
     return f"<hidden: {len(canonical)} chars, sha256 {digest}>"
+
+
+# A URL's userinfo, query and fragment are hidden on their own (_display_location), so each
+# can be short: "admin:hunter2" as a length and a bare sha256 prefix is guessable offline from
+# the screen (SC-85). These parts get a tag keyed per run instead, with no length: two parts
+# still look different on one screen, and the tag is useless off it.
+_RUN_KEY = os.urandom(32)
+
+
+def _part_fingerprint(text: str) -> str:
+    tag = hmac.new(_RUN_KEY, text.encode(), hashlib.sha256).hexdigest()[:12]
+    return f"<hidden, tag {tag}>"
 
 
 # What the approver hides (2280a4f2319db890). Not the audit log's list: that one hides
@@ -397,7 +411,7 @@ def _member_class(key: str) -> frozenset[str] | None:
 
 
 def _display_location(value: str) -> str | None:
-    """``scheme://host[:port]/path`` of a URL, userinfo, query and fragment fingerprinted.
+    """``scheme://host[:port]/path`` of a URL, userinfo, query and fragment replaced by tags.
 
     None when the value is not one the operator can read one way only.
     """
@@ -417,12 +431,12 @@ def _display_location(value: str) -> str | None:
         return None
     shown = f"{parts.scheme}://"
     if at:
-        shown += f"{_fingerprint(userinfo)}@"
+        shown += f"{_part_fingerprint(userinfo)}@"
     shown += hostport + parts.path
     if parts.query:
-        shown += f"?{_fingerprint(parts.query)}"
+        shown += f"?{_part_fingerprint(parts.query)}"
     if parts.fragment:
-        shown += f"#{_fingerprint(parts.fragment)}"
+        shown += f"#{_part_fingerprint(parts.fragment)}"
     return shown
 
 
@@ -472,7 +486,7 @@ def _display_value(value: Any, key: str = "", under_secret: bool = False) -> Any
     however deep, unless it is a toggle literal or its own key is one of four member
     classes (``_display_member``): a plain key (``role``, ``type``: a short string with no
     space or colon), a location (``url``, ``token_url``: ``scheme://host/path`` with
-    userinfo, query and fragment fingerprinted), a scope (``scopes``: each scope a short
+    userinfo, query and fragment replaced by per-run tags), a scope (``scopes``: each scope a short
     token) or an identity (``role_arn``, ``client_id``). ``auth: {"role": "admin",
     "basic": ...}`` shows the role and hides the rest, ``auth: {"scheme": "Basic <b64>"}``
     hides the scheme's value, and ``password: {"value": ...}`` hides the value. A member
@@ -517,6 +531,9 @@ def _esc(value: Any) -> str:
 _TRAILER_COLUMNS = 160
 _TRAILER_KEYS = 20
 _LONG_BLOCK_LINES = 200
+# One very long value is a few block lines but wraps to many terminal rows, so the warning
+# also counts characters: 200 rows of 160 columns.
+_LONG_BLOCK_CHARS = _LONG_BLOCK_LINES * _TRAILER_COLUMNS
 
 
 def _cut(line: str) -> str:
@@ -534,17 +551,21 @@ def _trailer_value(key: str, value: Any) -> str:
     return _esc(_display_value(value, key))
 
 
-def render_trailer(record: dict[str, Any], block_lines: int) -> str:
-    """The summary printed last, right above the prompt: tool, size, digest, top level."""
+def render_trailer(record: dict[str, Any], block: str) -> str:
+    """The summary printed last, right above the prompt: tool, size, digest, top level.
+
+    Every line is bounded: the tool comes from the pending record, which the agent can write.
+    """
     arguments = record["arguments"]
     digest = _canonical_args_digest(arguments)
+    block_lines = block.count("\n") + 1
     lines = ["---"]
-    if block_lines > _LONG_BLOCK_LINES:
+    if block_lines > _LONG_BLOCK_LINES or len(block) > _LONG_BLOCK_CHARS:
         lines.append(
-            f"WARNING: arguments span {block_lines} lines; the command may have scrolled off. "
-            "Read it with --pager before approving."
+            f"WARNING: arguments span {block_lines} lines ({len(block)} chars); the command may "
+            "have scrolled off. Read it with --pager before approving."
         )
-    lines.append(f"tool:        {_esc(record['tool'])}")
+    lines.append(_cut(f"tool:        {_esc(record['tool'])}"))
     lines.append(
         f"arguments:   {block_lines} lines, {len(arguments)} top-level keys, sha256 {digest[:16]}"
     )
@@ -575,7 +596,7 @@ def render_request(record: dict[str, Any]) -> str:
         f"agent:       {_esc(record['agent_id'])}\n"
         f"tool:        {_esc(record['tool'])}\n"
         f"approval id: {_esc(record['approval_id'])}\n"
-        f"arguments:\n{args}\n" + render_trailer(record, args.count("\n") + 1)
+        f"arguments:\n{args}\n" + render_trailer(record, args)
     )
 
 
@@ -701,7 +722,7 @@ async def run(
         block = json.dumps(
             _display_value(record["arguments"]), indent=2, sort_keys=True, ensure_ascii=True
         )
-        print(render_trailer(record, block.count("\n") + 1), file=out)
+        print(render_trailer(record, block), file=out)
     else:
         print(rendering, file=out)
     if not confirm("Approve? [y/N] "):

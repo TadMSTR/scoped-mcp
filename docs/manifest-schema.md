@@ -487,8 +487,10 @@ hidden the same way unless it is a toggle literal, or its own key is one of thes
 `type`, `scheme`, `mode`, `username` or `user` with a string of at most 64 letters, digits
 or `_.@-`; a location (`url`, `uri`, `endpoint`, `token_url`, `auth_url`, `authorize_url`,
 `issuer`, `host`, `server`, `redirect_uri`), shown as `scheme://host[:port]/path` with any
-userinfo, query and fragment replaced by their own digest, and hidden whole if it has a
-space, a control character, a backslash or a host that is not a plain name or IP address;
+userinfo, query and fragment each replaced by a tag keyed per run (no length), and shown
+only when it is at most 2048 printable ASCII characters with no space or backslash, its host
+is a plain name, IPv4 or bracketed IPv6 address (with an optional port), and
+`urlunsplit(urlsplit(value))` gives it back unchanged; otherwise hidden whole;
 a scope (`scope`, `scopes`, `permissions`, `grant_type`, `audience`, `aud`), each scope at
 most 128 of `A-Za-z0-9_.:/@*-`; or an identity (`role_arn`, `arn`, `policy`, `policies`,
 `region`, `account`, `account_id`, `tenant`, `tenant_id`, `client_id`, `key_id`, `kid`), at
@@ -497,7 +499,7 @@ name were above it. A member whose own name is a credential, such as `client_sec
 hidden whatever its class), with control and non-ASCII
 characters escaped. After the arguments comes a bounded summary: the tool, the arguments'
 line count, top-level key count and digest prefix, and up to 20 top-level keys with their
-values, each line cut at 160 columns. Above 200 lines it opens with a warning to read the
+values, each line cut at 160 columns. Above 200 lines or 32,000 characters it opens with a warning to read the
 request with `--pager`. The summary is the only cut text; the arguments above it are whole. Since v1.29.0 the approver's credential names are narrower than the
 audit log's: passwords, tokens, secrets, credentials, authorization, cookies, `auth`,
 `bearer`, and API, private, secret and access keys (in any case style, glued forms such as

@@ -445,15 +445,32 @@ def test_hitl_approver_location_member_keys_in_any_case_style(key: str) -> None:
 
 
 def test_hitl_approver_fingerprints_userinfo_query_and_fragment_but_shows_host_and_path() -> None:
-    from scoped_mcp.hitl_approver import _display_value, _fingerprint
+    from scoped_mcp.hitl_approver import _display_value, _part_fingerprint
 
     url = "https://user:" + _PW + "@h.example:8443/p/q?token=abc#frag"
     shown = _display_value({"auth": {"url": url}})["auth"]["url"]
     assert shown == (
-        f"https://{_fingerprint('user:' + _PW)}@h.example:8443/p/q"
-        f"?{_fingerprint('token=abc')}#{_fingerprint('frag')}"
+        f"https://{_part_fingerprint('user:' + _PW)}@h.example:8443/p/q"
+        f"?{_part_fingerprint('token=abc')}#{_part_fingerprint('frag')}"
     )
     assert _PW not in shown and "abc" not in shown and "frag" not in shown.split("#", 1)[0]
+
+
+def test_hitl_approver_url_part_tag_has_no_length_and_no_bare_hash() -> None:
+    """SC-85: a short userinfo hidden as its length and an unsalted sha256 prefix can be
+    guessed offline from the screen. The part tag is keyed per run and carries no length."""
+    import hashlib
+
+    from scoped_mcp import hitl_approver
+
+    userinfo = "admin:" + _PW
+    tag = hitl_approver._part_fingerprint(userinfo)
+    bare = hashlib.sha256(json.dumps(userinfo).encode()).hexdigest()[:12]
+    assert "chars" not in tag and str(len(userinfo)) not in tag
+    assert bare not in tag and hashlib.sha256(userinfo.encode()).hexdigest()[:12] not in tag
+    # Stable within a run, so two requests on one screen can be told apart ...
+    assert tag == hitl_approver._part_fingerprint(userinfo)
+    assert tag != hitl_approver._part_fingerprint("admin:other")
 
 
 @pytest.mark.parametrize(
@@ -473,6 +490,8 @@ def test_hitl_approver_fingerprints_userinfo_query_and_fragment_but_shows_host_a
         # only from a value that urlunsplit gives back unchanged.
         "https://h.example/p?",
         "https://h.example/p#",
+        # Over the 2048-character cap.
+        "https://h.example/" + "p" * 2048,
     ],
 )
 def test_hitl_approver_hides_a_url_that_reads_two_ways(url: str) -> None:
@@ -483,7 +502,16 @@ def test_hitl_approver_hides_a_url_that_reads_two_ways(url: str) -> None:
 
 @pytest.mark.parametrize(
     ("value", "shown"),
-    [("vault.example:8200", True), ("10.0.0.5", True), ("[::1]:8443", True), ("bad host", False)],
+    [
+        ("vault.example:8200", True),
+        ("10.0.0.5", True),
+        ("[::1]:8443", True),
+        ("bad host", False),
+        # Printable, no "://": only the host pattern refuses these.
+        ("h_st.example", False),
+        ("vault.example:port", False),
+        ("-vault.example", False),
+    ],
 )
 def test_hitl_approver_bare_host_member(value: str, shown: bool) -> None:
     from scoped_mcp.hitl_approver import _display_value

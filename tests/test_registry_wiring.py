@@ -815,7 +815,10 @@ def test_a_started_mcp_proxy_runs_the_before_hook_for_its_manifest_key(
         )
         upstream.call_tool = AsyncMock(return_value=_Result(data={"ok": True}, content=[]))
         client_cls.return_value = upstream
-        server = build_server(agent_ctx, manifest)
+        # Production always passes middleware (server.py adds SessionAttributionMiddleware),
+        # and MiddlewareChain.wrap re-sets the proxied tool's annotations, which Python 3.14's
+        # functools.wraps drops. A broker with no middleware is not a shape production builds.
+        server = build_server(agent_ctx, manifest, middleware=[_RecordingMiddleware()])
 
         clear_hooks()
         register_before("bus", "log_event", sign)
