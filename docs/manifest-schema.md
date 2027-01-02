@@ -512,7 +512,8 @@ audit log's: passwords, tokens, secrets, credentials, authorization, cookies, `a
 (`ssh_key`, `deploy_key`, `signing_key`, …) is shown only when its value is a public key.
 Nothing is hidden for its content: a private key under a name outside those lists is shown
 in full. The approver reads the answer from `/dev/tty`, discards anything typed before the prompt
-appeared, and refuses to run without a terminal.
+appeared (best-effort: if the terminal refuses the flush, the prompt runs without it, and only
+`y` or `yes` approves), and refuses to run without a terminal.
 Its configuration — `~/.config/scoped-mcp/approver.yml` of the running account, resolved
 from the password database rather than `$HOME` — holds `state_url` and `private_key_path`.
 Both that file and the key must be accessible to their owner only (`0400`/`0600`), checked

@@ -8,7 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [1.29.1] — 2027-01-01
 
 The HITL approver shows the values that decide what a request does and are not secrets,
-and ends with a bounded summary right above the prompt. Five test gaps are closed.
+and ends with a bounded summary right above the prompt. The test gaps listed under *Tests*
+are closed.
 
 ### Changed
 - **The approver shows a toggle literal under any credential name** (2280a4f2319db890). `0`, `1`, and the strings `""`, `0`, `1`, `true`, `false`, `yes`,
@@ -31,7 +32,9 @@ and ends with a bounded summary right above the prompt. Five test gaps are close
 - **A bool inside a scope list under a credential block is shown** (`auth: {"permissions":
   [true, false]}`), as 1.29.0 showed it; this release's scope-list rule had fingerprinted it.
 - **`Approve? [y/N]` discards input typed before the prompt appeared**, so a `y` typed while
-  a long request printed is not read as the answer.
+  a long request printed is not read as the answer. The discard is best-effort: if the
+  terminal refuses the flush, the prompt runs without it, and only `y` or `yes` still
+  approves.
 
 ### Added
 - **A summary after the arguments, right above `Approve? [y/N]`** (994261aba3a0e4ee): the
