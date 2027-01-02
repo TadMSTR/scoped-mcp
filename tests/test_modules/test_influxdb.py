@@ -7,6 +7,8 @@ M3 (measurement validation).
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 respx = pytest.importorskip("respx")
@@ -387,7 +389,7 @@ async def test_write_points_blocked_bucket(influx_module: InfluxDBModule) -> Non
 @pytest.mark.asyncio
 @respx.mock
 async def test_delete_points_success(influx_module: InfluxDBModule) -> None:
-    respx.post("http://influxdb.test/api/v2/delete").mock(return_value=Response(204))
+    route = respx.post("http://influxdb.test/api/v2/delete").mock(return_value=Response(204))
     result = await influx_module.delete_points(
         bucket="metrics",
         measurement="cpu",
@@ -395,6 +397,15 @@ async def test_delete_points_success(influx_module: InfluxDBModule) -> None:
         stop="2024-01-02T00:00:00Z",
     )
     assert result is True
+    # 531f04ce8feab077: read what was sent. An empty predicate deletes every measurement
+    # in the bucket over the range, and a test that only checks the return value can't tell.
+    request = route.calls.last.request
+    assert dict(request.url.params) == {"org": "testorg", "bucket": "metrics"}
+    assert json.loads(request.content) == {
+        "start": "2024-01-01T00:00:00Z",
+        "stop": "2024-01-02T00:00:00Z",
+        "predicate": '_measurement="cpu"',
+    }
 
 
 @pytest.mark.asyncio

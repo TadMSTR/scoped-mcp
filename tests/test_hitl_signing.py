@@ -10,8 +10,10 @@ production does.
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import os
+import subprocess
 import time
 from typing import Any
 
@@ -663,6 +665,205 @@ def test_render_does_not_truncate():
     assert "TAIL" in hitl_approver.render_request(rec)
 
 
+# ── the summary above the prompt (994261aba3a0e4ee) ─────────────────────────
+# The arguments are agent text of any size. Without a bounded summary after them, about
+# 20k padding lines push the command past scrollback before `Approve? [y/N]`.
+
+
+def _rec(arguments: dict) -> dict:
+    return {"agent_id": AGENT, "tool": TOOL, "approval_id": "a.b", "arguments": arguments}
+
+
+def test_render_trailer_is_present_and_last():
+    rec = _rec({"command": "ls -l", "cwd": "/srv"})
+    out = hitl_approver.render_request(rec)
+    block, sep, trailer = out.rpartition("\n---\n")
+    assert sep, out
+    assert '"command": "ls -l"' in block  # the block is whole, above the trailer
+    lines = trailer.rstrip("\n").split("\n")
+    assert lines[0] == f"tool:        {json.dumps(TOOL)}"
+    digest = _canonical_args_digest(rec["arguments"])
+    # The block is four lines: "{", two members, "}".
+    assert lines[1] == f"arguments:   4 lines, 2 top-level keys, sha256 {digest[:16]}"
+    assert lines[2:] == ["top-level:", '  "command": "ls -l"', '  "cwd": "/srv"']
+    assert "WARNING" not in out
+
+
+def test_render_trailer_warns_for_one_long_value_as_well_as_many_lines():
+    # One value of 40,000 characters is a three-line block that still wraps past scrollback.
+    out = hitl_approver.render_request(_rec({"command": "x" * 40_000}))
+    tl = out.rpartition("\n---\n")[2].split("\n")
+    assert tl[0].startswith("WARNING: arguments span 3 lines (") and "--pager" in tl[0]
+
+
+def test_render_trailer_cuts_a_long_tool_name():
+    rec = _rec({"a": 1})
+    rec["tool"] = "t" * 5000
+    tl = hitl_approver.render_request(rec).rpartition("\n---\n")[2].split("\n")
+    tool = next(x for x in tl if x.startswith("tool:"))
+    assert len(tool) <= 160 + len("... (+9999 chars)") and tool.endswith(" chars)")
+
+
+def test_render_trailer_shows_the_real_command_under_padding_not_a_nested_decoy():
+    args: dict = {f"pad_{i:05d}": "x" for i in range(20_000)}
+    args["command"] = "rm -rf /srv/data"
+    args["pad_00007"] = {"command": "ls"}  # nested decoy
+    out = hitl_approver.render_request(_rec(args))
+    trailer = out.rpartition("\n---\n")[2]
+    tl = trailer.split("\n")
+    assert tl[0].startswith("WARNING: arguments span ") and "--pager" in tl[0]
+    assert '  "command": "rm -rf /srv/data"' in tl
+    assert '"ls"' not in trailer  # the decoy's value is not in the summary
+    assert "  (+19981 more top-level keys; read with --pager)" in tl
+    assert len(tl) < 40  # the summary itself can't push anything off screen
+    assert out.endswith("\n") and tl[-2].startswith("  (+")
+
+
+def test_render_trailer_lists_at_most_twenty_keys_and_says_how_many_it_left_out():
+    args = {f"a{i:02d}": i for i in range(25)}
+    tl = hitl_approver.render_request(_rec(args)).rpartition("\n---\n")[2].split("\n")
+    shown = [x for x in tl if x.startswith('  "a')]
+    assert len(shown) == 20 and "  (+5 more top-level keys; read with --pager)" in tl
+
+
+def test_render_trailer_cuts_long_lines_and_hides_what_the_block_hides():
+    rec = _rec({"body": "y" * 500, "password": "hunter2", "cfg": {"k": 1}, "ids": [1, 2]})
+    out = hitl_approver.render_request(rec)
+    assert "y" * 500 in out  # the block is not cut
+    tl = out.rpartition("\n---\n")[2].split("\n")
+    body = next(x for x in tl if x.startswith('  "body"'))
+    full = "  " + json.dumps("body") + ": " + json.dumps("y" * 500)
+    assert body == full[:160] + f"... (+{len(full) - 160} chars)"  # cut at exactly 160
+    assert len(body) <= 160 + len("... (+999 chars)") and body.endswith(
+        f"... (+{len(chr(32) * 2 + json.dumps('body') + ': ' + json.dumps('y' * 500)) - 160} chars)"
+    )
+    assert "hunter2" not in out
+    assert '  "cfg": <object: 1 keys>' in tl and '  "ids": <list: 2 items>' in tl
+
+
+def test_render_trailer_escapes_terminal_control_in_keys_and_values():
+    out = hitl_approver.render_request(_rec({"k\x1b[2J": "v\r\u202e"}))
+    assert "\x1b" not in out and "\r" not in out and "\u202e" not in out
+
+
+@pytest.mark.asyncio
+async def test_approver_pager_shows_the_whole_request_then_the_summary(key):
+    redis = FakeRedis()
+    aid = await _pending(redis, key)
+    paged: list[str] = []
+    out = io.StringIO()
+    rc = await hitl_approver.run(
+        aid,
+        deny=False,
+        client=redis,
+        private_key=key,
+        confirm=lambda _p: False,
+        out=out,
+        pager=lambda text: paged.append(text) or True,
+    )
+    assert rc == hitl_approver.EXIT_REFUSED
+    assert len(paged) == 1 and "arguments:\n{" in paged[0] and "\n---\n" in paged[0]
+    printed = out.getvalue()
+    assert printed.startswith("---\n") and "arguments:\n{" not in printed
+    # What is printed after the pager is the pager's own summary, word for word.
+    assert printed.startswith("---\n" + paged[0].rpartition("\n---\n")[2])
+
+
+def test_approver_page_runs_less_with_shell_escapes_off(monkeypatch):
+    seen: dict = {}
+
+    def fake_run(argv, **kw):
+        seen["argv"], seen["kw"] = argv, kw
+        return subprocess.CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(hitl_approver.subprocess, "run", fake_run)
+    monkeypatch.setenv("LESSOPEN", "|/tmp/evil %s")
+    assert hitl_approver.page("text", "/usr/bin/less") is True
+    assert seen["argv"] == ["/usr/bin/less", "-R"]
+    assert seen["kw"]["input"] == "text"
+    env = seen["kw"]["env"]
+    assert env["LESSSECURE"] == "1" and env["LESSHISTFILE"] == "-"
+    assert "LESSOPEN" not in env and env["PATH"] == "/usr/bin:/bin"
+
+
+@pytest.mark.parametrize("outcome", [1, OSError("exec format error")])
+def test_approver_page_reports_a_failed_less(monkeypatch, outcome):
+    def fake_run(argv, **kw):
+        if isinstance(outcome, Exception):
+            raise outcome
+        return subprocess.CompletedProcess(argv, outcome)
+
+    monkeypatch.setattr(hitl_approver.subprocess, "run", fake_run)
+    assert hitl_approver.page("text", "/usr/bin/less") is False
+
+
+@pytest.mark.asyncio
+async def test_approver_failed_pager_prints_the_whole_request_before_the_prompt(key):
+    redis = FakeRedis()
+    aid = await _pending(redis, key)
+    out, err = io.StringIO(), io.StringIO()
+    prompted: list[str] = []
+    rc = await hitl_approver.run(
+        aid,
+        deny=False,
+        client=redis,
+        private_key=key,
+        confirm=lambda _p: prompted.append(out.getvalue()) or False,
+        out=out,
+        err=err,
+        pager=lambda _text: False,
+    )
+    assert rc == hitl_approver.EXIT_REFUSED
+    assert "the pager failed" in err.getvalue()
+    # The operator never saw the pager, so the whole rendering is printed before the prompt.
+    assert len(prompted) == 1 and "arguments:\n{" in prompted[0] and "\n---\n" in prompted[0]
+
+
+def test_approver_main_passes_the_pager_to_run(monkeypatch):
+    seen: dict = {}
+    paged: list = []
+
+    async def fake_run(approval_id, **kw):
+        seen.update(kw)
+        kw["pager"]("rendering")
+        return hitl_approver.EXIT_REFUSED
+
+    class _Client:
+        async def aclose(self):
+            return None
+
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr(hitl_approver.os.path, "exists", lambda _p: True)
+    monkeypatch.setattr(hitl_approver, "find_pager", lambda: "/usr/bin/less")
+    monkeypatch.setattr(
+        hitl_approver, "page", lambda text, less: paged.append((text, less)) or True
+    )
+    monkeypatch.setattr(
+        hitl_approver, "load_config", lambda _p: {"private_key_path": "k", "state_url": "redis://x"}
+    )
+    monkeypatch.setattr(hitl_approver, "load_private_key", lambda _p: object())
+    monkeypatch.setattr(hitl_approver, "run", fake_run)
+    import redis.asyncio as aioredis
+
+    monkeypatch.setattr(aioredis, "from_url", lambda *a, **k: _Client())
+    assert hitl_approver.main(["--pager", f"{AGENT}.aaaaaaaaaaaa"]) == hitl_approver.EXIT_REFUSED
+    assert seen["pager"] is not None and paged == [("rendering", "/usr/bin/less")]
+
+
+def test_approver_main_pager_without_less_refuses(monkeypatch, capsys):
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr(hitl_approver.os.path, "exists", lambda _p: True)
+    monkeypatch.setattr(hitl_approver, "find_pager", lambda: None)
+    assert hitl_approver.main(["--pager", f"{AGENT}.aaaaaaaaaaaa"]) == hitl_approver.EXIT_CONFIG
+    assert "--pager needs less" in capsys.readouterr().err
+
+
+def test_approver_help_lists_pager(capsys):
+    with pytest.raises(SystemExit):
+        hitl_approver.main(["--help"])
+    assert "--pager" in capsys.readouterr().out
+
+
 def test_approver_main_requires_a_terminal(monkeypatch, capsys):
     monkeypatch.setattr("sys.stdin.isatty", lambda: False)
     assert hitl_approver.main([f"{AGENT}.aaaaaaaaaaaa"]) == hitl_approver.EXIT_REFUSED
@@ -965,6 +1166,31 @@ def test_tty_confirm_refuses_when_the_tty_cannot_open(monkeypatch) -> None:
 
     monkeypatch.setattr(hitl_approver, "open", _no_tty, raising=False)
     assert hitl_approver._tty_confirm("Approve? [y/N] ") is False
+
+
+def test_tty_confirm_flushes_typed_ahead_input_before_the_prompt(monkeypatch, capsys) -> None:
+    import io
+
+    from scoped_mcp import hitl_approver
+
+    events: list = []
+
+    class _Tty(io.StringIO):
+        def fileno(self) -> int:
+            return 7
+
+        def readline(self, *a):
+            events.append("read")
+            return "y\n"
+
+    def _flush(fd, queue):
+        events.append(("flush", fd, queue, capsys.readouterr().out))
+
+    monkeypatch.setattr(hitl_approver, "open", lambda *a, **k: _Tty(), raising=False)
+    monkeypatch.setattr(hitl_approver.termios, "tcflush", _flush)
+    assert hitl_approver._tty_confirm("Approve? [y/N] ") is True
+    # Flushed on the terminal's input queue, before the prompt was written, then read.
+    assert events == [("flush", 7, hitl_approver.termios.TCIFLUSH, ""), "read"]
 
 
 def test_tty_confirm_reads_the_controlling_terminal(monkeypatch) -> None:
