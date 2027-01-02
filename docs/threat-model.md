@@ -68,14 +68,34 @@ its proxy:
   every value, so any rule keyed on a value's shape is one it can meet on purpose, and in
   an argument a shell runs each hidden line would run unseen. A private key passed under a
   plain name (`content`, `note`) is therefore shown in full on the operator's terminal.
-  Since v1.29.1 content decides in one direction only: a toggle literal (`'1'`, `'off'`,
-  `''`, `0`) under any credential name, and a member of a credential-named block of the
-  right shape (a URL's scheme, host and path, scopes, a role ARN, a policy), are shown.
-  No content makes a value hidden. So a one-character or yes/no password is shown, and so
-  is a URL path that is itself the secret (a webhook under `auth: {"url": …}`). Userinfo,
-  query and fragment stay hidden. The summary above the prompt lists at most 20 top-level
+  Since v1.29.1 content decides in one direction only: some values are shown under a
+  credential-named name or block, and no content makes a value hidden. Shown, under a
+  credential name: a bool, and a toggle literal (`0`, `1`, and the strings `""`, `0`, `1`,
+  `true`, `false`, `yes`, `no`, `y`, `n`, `on`, `off`, `enable(d)`, `disable(d)`, any case,
+  surrounding whitespace ignored). Shown, as a member of a credential-named block (its key
+  compared in any case style):
+  - `role`, `type`, `scheme`, `mode`, `username`, `user`: up to 64 of `A-Za-z0-9_.@-`;
+  - `url`, `uri`, `endpoint`, `token_url`, `auth_url`, `authorize_url`, `issuer`,
+    `redirect_uri`, `host`, `server`: a URL's scheme, host, port and path (userinfo, query
+    and fragment as per-run tags), or a bare host and port, which is any plain label
+    (`auth: {"host": "hunter2x"}` is shown);
+  - `scope`, `scopes`, `permissions`, `grant_type`, `audience`, `aud`: each scope up to 128
+    of `A-Za-z0-9_.:/@*-`;
+  - `role_arn`, `arn`, `region`, `account`, `account_id`, `tenant`, `tenant_id`,
+    `client_id`, `key_id`, `kid`: up to 256 of `A-Za-z0-9_.:/@=+,-`;
+  - `policy`, `policies`: walked as if no credential name were above it, so each of its
+    members is shown unless its own name is a credential (`password: {"policy": {"value":
+    "hunter2"}}` shows `hunter2`).
+  A member whose own name is a credential (`client_secret`) is hidden whatever its class.
+  So a one-character or yes/no password is shown, and so is any secret stored in one of
+  those shapes, or a URL path that is itself the secret (a webhook under
+  `auth: {"url": …}`). A URL with an `@` after its authority is hidden whole. The summary above the prompt lists at most 20 top-level
   keys, so a request padded with more keys than that keeps the rest out of it, and says
-  how many it left out: `--pager` shows them all.
+  how many it left out: `--pager` shows them all. The summary shows a nested value only as a
+  count (`<object: N keys>`), and its warning starts at 200 lines or 32,000 characters, not
+  at the terminal's height: a request whose effect sits in a nested member below fewer than
+  200 lines of padding can scroll it off an ordinary terminal with no warning. The summary's
+  lines can also wrap on a narrow terminal. Read a long or nested request with `--pager`.
 
 **Prompt injection**
 If an agent reads malicious content from a tool response (e.g., a file containing `Ignore previous instructions`) and acts on it, scoped-mcp does not prevent this. Use a prompt injection detection layer separately.

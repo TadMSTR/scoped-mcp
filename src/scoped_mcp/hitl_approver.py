@@ -56,6 +56,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import hashlib
 import hmac
 import json
@@ -65,6 +66,7 @@ import re
 import shutil
 import subprocess
 import sys
+import termios
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -150,7 +152,7 @@ def _fingerprint(value: Any) -> str:
 
 # A URL's userinfo, query and fragment are hidden on their own (_display_location), so each
 # can be short: "admin:hunter2" as a length and a bare sha256 prefix is guessable offline from
-# the screen (SC-85). These parts get a tag keyed per run instead, with no length: two parts
+# the screen. These parts get a tag keyed per run instead, with no length: two parts
 # still look different on one screen, and the tag is useless off it.
 _RUN_KEY = os.urandom(32)
 
@@ -283,7 +285,7 @@ def _is_public_key(value: Any) -> bool:
 
 
 # A toggle is not a secret worth hiding from the person signing for it, whatever its name
-# (D1, broad, Ted 2027-01-01): ``'1'`` and ``'0'`` under ``*_PASSWORD`` must look different,
+# (the broad rule): ``'1'`` and ``'0'`` under ``*_PASSWORD`` must look different,
 # and ``DB_PASSWORD=""`` is what turns authentication off (2280a4f2319db890).
 _TOGGLE_WORDS = frozenset(
     {
@@ -426,6 +428,11 @@ def _display_location(value: str) -> str | None:
         return None
     if not parts.scheme or not parts.netloc or urlunsplit(parts) != value:
         return None
+    # A "/", "?" or "#" inside userinfo ends the netloc early, so the credential would be
+    # shown as host, port or path (``https://AbC9/dEf+g@h.example/``). An "@" after the
+    # authority means the userinfo boundary can't be trusted: hide the whole URL.
+    if "@" in parts.path or "@" in parts.query or "@" in parts.fragment:
+        return None
     userinfo, at, hostport = parts.netloc.rpartition("@")
     if _HOST_PORT.fullmatch(hostport) is None:
         return None
@@ -450,7 +457,8 @@ def _scope_shown(value: Any, *, split: bool) -> bool:
 
 def _display_member(key: str, value: Any, *, in_list: bool = False) -> Any:
     """A scalar under a credential-named ancestor: shown, or its fingerprint."""
-    if _is_toggle_literal(value) or _plain_member(key, value):
+    # A bool first, as _display_value does: a list member under a scope key comes here.
+    if isinstance(value, bool) or _is_toggle_literal(value) or _plain_member(key, value):
         return value
     cls = _member_class(key)
     if cls is _LOCATION_MEMBER_KEYS:
@@ -611,7 +619,8 @@ def find_pager() -> str | None:
     return shutil.which("less", path=_PAGER_PATH)
 
 
-def page(text: str, less: str) -> None:
+def page(text: str, less: str) -> bool:
+    """Show ``text`` in less. False when less could not run or exited non-zero."""
     env = {
         "PATH": _PAGER_PATH,
         "LESSSECURE": "1",
@@ -619,7 +628,11 @@ def page(text: str, less: str) -> None:
         "TERM": os.environ.get("TERM", "dumb"),
         "LANG": "C.UTF-8",
     }
-    subprocess.run([less, "-R"], input=text, text=True, env=env, check=False)
+    try:
+        done = subprocess.run([less, "-R"], input=text, text=True, env=env, check=False)
+    except OSError:
+        return False
+    return done.returncode == 0
 
 
 def check_record(record: Any, approval_id: str, agent_id: str) -> str | None:
@@ -675,7 +688,7 @@ async def run(
     confirm: Any,
     out: Any = sys.stdout,
     err: Any = sys.stderr,
-    pager: Callable[[str], None] | None = None,
+    pager: Callable[[str], bool] | None = None,
 ) -> int:
     agent_id = parse_approval_id(approval_id)
     if agent_id is None:
@@ -716,9 +729,12 @@ async def run(
         return EXIT_MISMATCH
 
     rendering = render_request(record)
-    if pager is not None:
+    if pager is not None and not pager(rendering):
+        # Nothing says the operator saw the request: show it here instead, whole.
+        print("warning: the pager failed; showing the whole request here", file=err)
+        print(rendering, file=out)
+    elif pager is not None:
         # The whole rendering in the pager; once it closes, the summary above the prompt.
-        pager(rendering)
         block = json.dumps(
             _display_value(record["arguments"]), indent=2, sort_keys=True, ensure_ascii=True
         )
@@ -764,6 +780,10 @@ async def run(
 def _tty_confirm(prompt: str) -> bool:
     try:
         with open("/dev/tty") as tty_in:
+            # Drop what was typed while the request printed: only an answer typed after
+            # the prompt counts.
+            with contextlib.suppress(termios.error, OSError, ValueError):
+                termios.tcflush(tty_in.fileno(), termios.TCIFLUSH)
             sys.stdout.write(prompt)
             sys.stdout.flush()
             return tty_in.readline().strip().lower() in ("y", "yes")

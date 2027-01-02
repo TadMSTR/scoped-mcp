@@ -379,8 +379,8 @@ def test_hitl_approver_shows_a_bool_toggle() -> None:
 # ── the approver shows toggles and the non-secret members of a credential block ──
 # 2280a4f2319db890: a string or int toggle under a credential-looking name, and the URL,
 # scopes, role ARN and policy inside a credential-named block, decide what is signed and
-# are not secrets. D1 (Ted, 2027-01-01): a toggle literal is shown under any credential
-# name, not only under toggle-shaped ones, so DB_PASSWORD="" (auth off) is seen too.
+# are not secrets. The broad rule: a toggle literal is shown under any credential name,
+# not only under toggle-shaped ones, so DB_PASSWORD="" (auth off) is seen too.
 
 
 @pytest.mark.parametrize(
@@ -458,7 +458,7 @@ def test_hitl_approver_fingerprints_userinfo_query_and_fragment_but_shows_host_a
 
 
 def test_hitl_approver_url_part_tag_has_no_length_and_no_bare_hash() -> None:
-    """SC-85: a short userinfo hidden as its length and an unsalted sha256 prefix can be
+    """A short userinfo hidden as its length and an unsalted sha256 prefix can be
     guessed offline from the screen. The part tag is keyed per run and carries no length."""
     import hashlib
 
@@ -1237,3 +1237,58 @@ def test_acronym_boundary_split_alone_makes_the_name_sensitive(name: str, normal
 
     assert _normalise_key(name) == normalised
     assert _key_looks_sensitive(name)
+
+
+# A "/", "?" or "#" inside userinfo ends the netloc early, and the credential was shown as
+# host, port or path. Any "@" after the authority hides the URL whole.
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://AbC9/dEf+g@h.example/",
+        "https://u:1234?x@h.example",
+        "https://u:ab#cd@h.example/p",
+        "https://u:a/?b@h.example/",
+        "https://h.example/p?password=a@b",
+        "https://h.example/p#frag@x",
+    ],
+)
+def test_hitl_approver_hides_a_url_with_an_at_after_the_authority(url: str) -> None:
+    from scoped_mcp.hitl_approver import _display_location, _display_value, _fingerprint
+
+    assert _display_location(url) is None
+    assert _display_value({"auth": {"url": url}}) == {"auth": {"url": _fingerprint(url)}}
+
+
+def test_hitl_approver_still_shows_a_url_whose_only_at_is_the_userinfo() -> None:
+    from scoped_mcp.hitl_approver import _display_location, _part_fingerprint
+
+    assert _display_location("https://u:p@h.example/x") == (
+        f"https://{_part_fingerprint('u:p')}@h.example/x"
+    )
+
+
+# The identity value pattern alone decides these: the key is an identity member, so only
+# _IDENTITY_VALUE can refuse them.
+@pytest.mark.parametrize("bad", ["app 42", "a" * 257, "app\n42", "app\x1b42", 'app"42'])
+def test_hitl_approver_hides_an_identity_member_the_value_pattern_refuses(bad: str) -> None:
+    from scoped_mcp.hitl_approver import _display_value, _fingerprint
+
+    assert _display_value({"auth": {"client_id": "app-42"}}) == {"auth": {"client_id": "app-42"}}
+    shown = _display_value({"auth": {"client_id": bad}})
+    assert shown == {"auth": {"client_id": _fingerprint(bad)}}
+
+
+def test_hitl_approver_shows_a_256_char_identity_member() -> None:
+    from scoped_mcp.hitl_approver import _display_value
+
+    args = {"auth": {"client_id": "a" * 256}}
+    assert _display_value(args) == args
+
+
+# A bool is shown under any name, a list member under a scope key included (1.29.0 showed
+# it; the scope-list branch routed it to _display_member, which fingerprinted it).
+def test_hitl_approver_shows_bools_in_a_scope_list_under_a_credential() -> None:
+    from scoped_mcp.hitl_approver import _display_value
+
+    args = {"auth": {"permissions": [True, False]}}
+    assert _display_value(args) == args

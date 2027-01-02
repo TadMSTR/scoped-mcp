@@ -490,7 +490,9 @@ or `_.@-`; a location (`url`, `uri`, `endpoint`, `token_url`, `auth_url`, `autho
 userinfo, query and fragment each replaced by a tag keyed per run (no length), and shown
 only when it is at most 2048 printable ASCII characters with no space or backslash, its host
 is a plain name, IPv4 or bracketed IPv6 address (with an optional port), and
-`urlunsplit(urlsplit(value))` gives it back unchanged; otherwise hidden whole;
+`urlunsplit(urlsplit(value))` gives it back unchanged, and no `@` follows the authority
+(in the path, query or fragment: a `/`, `?` or `#` inside userinfo would otherwise move the
+credential into the host or path); otherwise hidden whole;
 a scope (`scope`, `scopes`, `permissions`, `grant_type`, `audience`, `aud`), each scope at
 most 128 of `A-Za-z0-9_.:/@*-`; or an identity (`role_arn`, `arn`, `policy`, `policies`,
 `region`, `account`, `account_id`, `tenant`, `tenant_id`, `client_id`, `key_id`, `kid`), at
@@ -500,14 +502,17 @@ hidden whatever its class), with control and non-ASCII
 characters escaped. After the arguments comes a bounded summary: the tool, the arguments'
 line count, top-level key count and digest prefix, and up to 20 top-level keys with their
 values, each line cut at 160 columns. Above 200 lines or 32,000 characters it opens with a warning to read the
-request with `--pager`. The summary is the only cut text; the arguments above it are whole. Since v1.29.0 the approver's credential names are narrower than the
+request with `--pager`. The summary is the only cut text; the arguments above it are whole. If `less` can't run
+or exits non-zero under `--pager`, the approver says so and prints the whole request before
+the prompt. Since v1.29.0 the approver's credential names are narrower than the
 audit log's: passwords, tokens, secrets, credentials, authorization, cookies, `auth`,
 `bearer`, and API, private, secret and access keys (in any case style, glued forms such as
 `authtoken` included). Identifiers the audit log hides, such as `public_key`, `object_key`,
 `session`, `accessor`, `lease_id` and `role_id`, are shown. A key-material name
 (`ssh_key`, `deploy_key`, `signing_key`, …) is shown only when its value is a public key.
 Nothing is hidden for its content: a private key under a name outside those lists is shown
-in full. The approver reads the answer from `/dev/tty`, and refuses to run without a terminal.
+in full. The approver reads the answer from `/dev/tty`, discards anything typed before the prompt
+appeared, and refuses to run without a terminal.
 Its configuration — `~/.config/scoped-mcp/approver.yml` of the running account, resolved
 from the password database rather than `$HOME` — holds `state_url` and `private_key_path`.
 Both that file and the key must be accessible to their owner only (`0400`/`0600`), checked

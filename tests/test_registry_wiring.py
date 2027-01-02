@@ -835,6 +835,6 @@ def test_a_started_mcp_proxy_runs_the_before_hook_for_its_manifest_key(
     assert seen == [{"summary": "hello"}]
     sent = upstream.call_tool.await_args
     assert sent is not None
-    assert "signed-by-hook" in json.dumps(sent.args, default=str) + json.dumps(
-        sent.kwargs, default=str
-    )
+    # The hook's rewrite, under its own key, is what the upstream was sent.
+    assert sent.args[0] == "log_event"
+    assert sent.kwargs["arguments"] == {"summary": "hello", "signature": "signed-by-hook"}
