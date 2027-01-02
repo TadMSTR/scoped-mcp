@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import logging
 import pathlib
+import re
 import time
 
 import pytest
@@ -466,7 +467,9 @@ def test_hitl_approver_url_part_tag_has_no_length_and_no_bare_hash() -> None:
     userinfo = "admin:" + _PW
     tag = hitl_approver._part_fingerprint(userinfo)
     bare = hashlib.sha256(json.dumps(userinfo).encode()).hexdigest()[:12]
-    assert "chars" not in tag and str(len(userinfo)) not in tag
+    # The whole tag is a fixed label and 12 hex digits: no length field. (A "no digits of the
+    # length anywhere" check would be flaky: the hex digest can contain them.)
+    assert re.fullmatch(r"<hidden, tag [0-9a-f]{12}>", tag), tag
     assert bare not in tag and hashlib.sha256(userinfo.encode()).hexdigest()[:12] not in tag
     # Stable within a run, so two requests on one screen can be told apart ...
     assert tag == hitl_approver._part_fingerprint(userinfo)
