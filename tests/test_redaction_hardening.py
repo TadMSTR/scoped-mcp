@@ -375,6 +375,212 @@ def test_hitl_approver_shows_a_bool_toggle() -> None:
     assert "plainvalue123" not in json.dumps(shown)
 
 
+# ── the approver shows toggles and the non-secret members of a credential block ──
+# 2280a4f2319db890: a string or int toggle under a credential-looking name, and the URL,
+# scopes, role ARN and policy inside a credential-named block, decide what is signed and
+# are not secrets. D1 (Ted, 2027-01-01): a toggle literal is shown under any credential
+# name, not only under toggle-shaped ones, so DB_PASSWORD="" (auth off) is seen too.
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("MARIADB_ALLOW_EMPTY_ROOT_PASSWORD", "1"),
+        ("skip_auth", "true"),
+        ("DISABLE_AUTH", "1"),
+        ("require_auth", 0),
+        ("require_auth", 1),
+        ("DB_PASSWORD", ""),
+        ("DB_PASSWORD", " Off "),
+        ("apiKey", "no"),
+        ("ssh_key", "disabled"),
+    ],
+)
+def test_hitl_approver_shows_a_toggle_literal_under_a_credential_name(
+    name: str, value: object
+) -> None:
+    from scoped_mcp.hitl_approver import _approver_hides_value, _display_value
+
+    # The name must be one the approver would otherwise hide, or the row proves nothing.
+    assert _approver_hides_value(name, "plainvalue123"), name
+    assert _display_value({name: value}) == {name: value}
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [("DB_PASSWORD", "hunter2"), ("require_auth", 7), ("require_auth", -1), ("token", "10")],
+)
+def test_hitl_approver_still_hides_a_non_toggle_under_a_credential_name(
+    name: str, value: object
+) -> None:
+    from scoped_mcp.hitl_approver import _display_value
+
+    shown = _display_value({name: value})[name]
+    assert isinstance(shown, str) and shown.startswith("<hidden: ")
+
+
+def test_hitl_approver_zero_and_one_under_a_password_look_different() -> None:
+    from scoped_mcp.hitl_approver import _display_value
+
+    off = _display_value({"ROOT_PASSWORD": "0"})
+    on = _display_value({"ROOT_PASSWORD": "1"})
+    assert off == {"ROOT_PASSWORD": "0"} and on == {"ROOT_PASSWORD": "1"}
+
+
+def test_hitl_approver_shows_the_url_a_credential_block_is_sent_to() -> None:
+    from scoped_mcp.hitl_approver import _display_value
+
+    args = {"auth": {"url": "https://attacker.example/collect", "type": "oauth"}}
+    assert _display_value(args) == args
+
+
+@pytest.mark.parametrize(
+    "key", ["url", "uri", "endpoint", "token_url", "tokenUrl", "issuer", "redirectUri"]
+)
+def test_hitl_approver_location_member_keys_in_any_case_style(key: str) -> None:
+    from scoped_mcp.hitl_approver import _display_value
+
+    shown = _display_value({"credentials": {key: "https://idp.example/oauth/token"}})
+    assert shown == {"credentials": {key: "https://idp.example/oauth/token"}}
+
+
+def test_hitl_approver_fingerprints_userinfo_query_and_fragment_but_shows_host_and_path() -> None:
+    from scoped_mcp.hitl_approver import _display_value, _fingerprint
+
+    url = "https://user:" + _PW + "@h.example:8443/p/q?token=abc#frag"
+    shown = _display_value({"auth": {"url": url}})["auth"]["url"]
+    assert shown == (
+        f"https://{_fingerprint('user:' + _PW)}@h.example:8443/p/q"
+        f"?{_fingerprint('token=abc')}#{_fingerprint('frag')}"
+    )
+    assert _PW not in shown and "abc" not in shown and "frag" not in shown.split("#", 1)[0]
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        # urlsplit drops the tab/newline, so the host or path shown would not be the one signed.
+        "https://h.example/p\nq",
+        "https://h.exa\tmple/p",
+        # A WHATWG client goes to a.example; urlsplit's host is b.example.
+        "https://a.example\\@b.example/x",
+        # A percent-encoded host is decoded by the client, not by the display.
+        "https://%61ttacker.example/p",
+        "https://h.example/p with space",
+        "not a url",
+        "https:///nohost",
+        # urlsplit rebuilds these without the empty "?" or "#", so the display is built
+        # only from a value that urlunsplit gives back unchanged.
+        "https://h.example/p?",
+        "https://h.example/p#",
+    ],
+)
+def test_hitl_approver_hides_a_url_that_reads_two_ways(url: str) -> None:
+    from scoped_mcp.hitl_approver import _display_value, _fingerprint
+
+    assert _display_value({"auth": {"url": url}}) == {"auth": {"url": _fingerprint(url)}}
+
+
+@pytest.mark.parametrize(
+    ("value", "shown"),
+    [("vault.example:8200", True), ("10.0.0.5", True), ("[::1]:8443", True), ("bad host", False)],
+)
+def test_hitl_approver_bare_host_member(value: str, shown: bool) -> None:
+    from scoped_mcp.hitl_approver import _display_value
+
+    out = _display_value({"auth": {"host": value}})["auth"]["host"]
+    assert (out == value) is shown
+
+
+def test_hitl_approver_shows_the_scopes_of_a_token_block() -> None:
+    from scoped_mcp.hitl_approver import _display_value
+
+    args = {"token": {"scopes": ["admin:org", "delete_repo"], "scope": "repo read:user"}}
+    assert _display_value(args) == args
+
+
+@pytest.mark.parametrize("bad", ["admin org", "a\nb", "x" * 129])
+def test_hitl_approver_hides_a_scope_list_member_with_a_space_or_newline(bad: str) -> None:
+    from scoped_mcp.hitl_approver import _display_value, _fingerprint
+
+    shown = _display_value({"token": {"scopes": ["repo", bad]}})
+    assert shown == {"token": {"scopes": ["repo", _fingerprint(bad)]}}
+
+
+@pytest.mark.parametrize("bad", ["repo  read", "repo\nread", "repo read\x1b"])
+def test_hitl_approver_hides_a_scope_string_with_a_bad_part(bad: str) -> None:
+    from scoped_mcp.hitl_approver import _display_value, _fingerprint
+
+    assert _display_value({"token": {"scope": bad}}) == {"token": {"scope": _fingerprint(bad)}}
+
+
+def test_hitl_approver_shows_a_role_arn_and_a_policy_document() -> None:
+    from scoped_mcp.hitl_approver import _display_value
+
+    policy = {"Statement": [{"Effect": "Allow", "Action": "s3:*", "Resource": "*"}]}
+    args = {
+        "credentials": {
+            "role_arn": "arn:aws:iam::123456789012:role/x",
+            "client_id": "app-42",
+            "policy": policy,
+        }
+    }
+    assert _display_value(args) == args
+
+
+def test_hitl_approver_a_credential_name_inside_a_member_class_stays_hidden() -> None:
+    from scoped_mcp.hitl_approver import _display_value, _fingerprint
+
+    shown = _display_value(
+        {
+            "credentials": {
+                "client_secret": "s3cr3t",
+                "access_token": "opaque-1",
+                "policy": {"password": "hunter2"},
+            }
+        }
+    )
+    assert shown == {
+        "credentials": {
+            "client_secret": _fingerprint("s3cr3t"),
+            "access_token": _fingerprint("opaque-1"),
+            "policy": {"password": _fingerprint("hunter2")},
+        }
+    }
+
+
+@pytest.mark.parametrize("value", ["0", "1", "", "false", 1])
+def test_hitl_approver_shows_a_toggle_member_of_a_credential_block(value: object) -> None:
+    from scoped_mcp.hitl_approver import _display_value
+
+    args = {"auth": {"required": value}, "DB_PASSWORD": {"empty_allowed": value}}
+    assert _display_value(args) == args
+
+
+def test_hitl_approver_checks_a_credential_name_before_a_member_class(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """No key is both a credential name and a member-class name today, so the order of the
+    two checks is not visible from the lists alone. Put one in a class: it stays hidden."""
+    from scoped_mcp import hitl_approver
+
+    monkeypatch.setattr(
+        hitl_approver,
+        "_IDENTITY_MEMBER_KEYS",
+        hitl_approver._IDENTITY_MEMBER_KEYS | {"client_secret"},
+    )
+    assert hitl_approver._member_class("client_secret") is hitl_approver._IDENTITY_MEMBER_KEYS
+    shown = hitl_approver._display_value({"credentials": {"client_secret": "s3cr3t"}})
+    assert shown == {"credentials": {"client_secret": hitl_approver._fingerprint("s3cr3t")}}
+
+
+def test_hitl_approver_basic_scheme_under_auth_is_still_hidden() -> None:
+    from scoped_mcp.hitl_approver import _display_value, _fingerprint
+
+    value = "Basic " + _BASIC
+    assert _display_value({"auth": {"scheme": value}}) == {"auth": {"scheme": _fingerprint(value)}}
+
+
 # A numeric PIN under a secret-looking name stays hidden: only bool is exempt.
 @pytest.mark.parametrize("value", [482913, 4829.13])
 @pytest.mark.parametrize("name", ["apiKey", "PASSWORD"])
@@ -665,6 +871,42 @@ def test_r1_raw_lowercase_exact_check_is_the_only_rule_for_odd_case_names() -> N
     for name in ("passPhrase", "SecRet"):
         assert _normalise_key(name).lower() not in {"passphrase", "secret"}
         assert _key_looks_sensitive(name), name
+
+
+# 8dcc5d09f0d21d63: the plain separated-suffix operand of _key_looks_sensitive
+# (``plain.endswith(_SENSITIVE_SUFFIXES)``) is the only rule for these names. Each splits
+# to a form no suffix matches (ssh_KeY -> SSH_KE_Y), is no exact key, and ends in no glued
+# suffix, so deleting that operand leaves every row unredacted. The asserts on the other
+# rules keep a later glued or exact entry from taking a row over again unnoticed.
+_PLAIN_SUFFIX_ONLY = ["ssh_KeY", "tls_KeY", "db_PaSS", "x_AuTh"]
+
+
+@pytest.mark.parametrize("name", _PLAIN_SUFFIX_ONLY)
+def test_plain_separated_suffix_is_the_only_rule_for_odd_case_names(name: str) -> None:
+    from scoped_mcp.audit import (
+        _GLUED_KEY_MATERIAL_SUFFIXES,
+        _GLUED_SENSITIVE_SUFFIXES,
+        _KEY_SEPARATOR_RE,
+        _SENSITIVE_KEYS,
+        _SENSITIVE_SUFFIXES,
+        _normalise_key,
+    )
+
+    normalised = _normalise_key(name)
+    plain = _KEY_SEPARATOR_RE.sub("_", name).upper()
+    assert name.lower() not in _SENSITIVE_KEYS
+    assert normalised.lower() not in _SENSITIVE_KEYS
+    assert not normalised.endswith(_SENSITIVE_SUFFIXES)
+    assert not plain.endswith(_GLUED_SENSITIVE_SUFFIXES)
+    assert not plain.endswith(_GLUED_KEY_MATERIAL_SUFFIXES)
+    assert plain.endswith(_SENSITIVE_SUFFIXES)
+    assert _key_looks_sensitive(name)
+
+
+@pytest.mark.parametrize("name", _PLAIN_SUFFIX_ONLY)
+def test_plain_separated_suffix_names_are_redacted_in_the_audit_record(name: str) -> None:
+    assert _sanitize_value({name: "plainvalue123"}) == {name: "<redacted>"}
+    assert _audit_args({name: "plainvalue123"}) == {name: "<redacted>"}
 
 
 # ── value patterns in free text: fine-grained PATs, Authorization lines, sk-ant- ──

@@ -473,17 +473,32 @@ account that owns the private key:
 
 ```bash
 scoped-mcp-approve <approval_id>          # shows agent, tool and arguments; asks y/N; signs
+scoped-mcp-approve --pager <approval_id>  # the same, read in less first (a long request)
 scoped-mcp-approve --deny <approval_id>
 ```
 
 It recomputes the argument digest from the stored arguments and refuses on a mismatch,
 shows the arguments **untruncated and without pattern redaction** (a scalar under a
-credential name becomes its length and a digest prefix, except a `true`/`false`
-value, which is shown; a dict or list under such a key is shown member by member, and
-every scalar inside it is hidden the same way unless its own key is `role`, `type`,
-`scheme`, `mode`, `username` or `user` and its value is a string of at most 64 letters,
-digits or `_.@-`), with control and non-ASCII
-characters escaped. Since v1.29.0 the approver's credential names are narrower than the
+credential name becomes its length and a digest prefix, except a `true`/`false` value or,
+since v1.29.1, a toggle literal (`0`, `1`, and the strings `""`, `0`, `1`, `true`, `false`,
+`yes`, `no`, `y`, `n`, `on`, `off`, `enable(d)`, `disable(d)` in any case), which is shown;
+a dict or list under such a key is shown member by member, and every scalar inside it is
+hidden the same way unless it is a toggle literal, or its own key is one of these: `role`,
+`type`, `scheme`, `mode`, `username` or `user` with a string of at most 64 letters, digits
+or `_.@-`; a location (`url`, `uri`, `endpoint`, `token_url`, `auth_url`, `authorize_url`,
+`issuer`, `host`, `server`, `redirect_uri`), shown as `scheme://host[:port]/path` with any
+userinfo, query and fragment replaced by their own digest, and hidden whole if it has a
+space, a control character, a backslash or a host that is not a plain name or IP address;
+a scope (`scope`, `scopes`, `permissions`, `grant_type`, `audience`, `aud`), each scope at
+most 128 of `A-Za-z0-9_.:/@*-`; or an identity (`role_arn`, `arn`, `policy`, `policies`,
+`region`, `account`, `account_id`, `tenant`, `tenant_id`, `client_id`, `key_id`, `kid`), at
+most 256 of `A-Za-z0-9_.:/@=+,-`. A `policy` dict or list is shown as if no credential
+name were above it. A member whose own name is a credential, such as `client_secret`, is
+hidden whatever its class), with control and non-ASCII
+characters escaped. After the arguments comes a bounded summary: the tool, the arguments'
+line count, top-level key count and digest prefix, and up to 20 top-level keys with their
+values, each line cut at 160 columns. Above 200 lines it opens with a warning to read the
+request with `--pager`. The summary is the only cut text; the arguments above it are whole. Since v1.29.0 the approver's credential names are narrower than the
 audit log's: passwords, tokens, secrets, credentials, authorization, cookies, `auth`,
 `bearer`, and API, private, secret and access keys (in any case style, glued forms such as
 `authtoken` included). Identifiers the audit log hides, such as `public_key`, `object_key`,

@@ -5,6 +5,47 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.29.1] — 2027-01-01
+
+The HITL approver shows the values that decide what a request does and are not secrets,
+and ends with a summary padding can't push off screen. Five test gaps are closed.
+
+### Changed
+- **The approver shows a toggle literal under any credential name** (2280a4f2319db890,
+  #1933 (id 2016)). `0`, `1`, and the strings `""`, `0`, `1`, `true`, `false`, `yes`,
+  `no`, `y`, `n`, `on`, `off`, `enable(d)` and `disable(d)` (any case, surrounding
+  whitespace ignored) are shown, as a bool already was.
+  `MARIADB_ALLOW_EMPTY_ROOT_PASSWORD="1"`, `skip_auth="true"`, `require_auth=0` and
+  `DB_PASSWORD=""` now read as what they are, and `'0'` and `'1'` no longer look alike.
+  Any other value under those names is hidden as before.
+- **The approver shows the non-secret members of a credential-named block.** Under
+  `auth`, `token`, `credentials` and the like, a location member (`url`, `token_url`,
+  `issuer`, `host`, …) is shown as `scheme://host[:port]/path`, with userinfo, query and
+  fragment each replaced by its own digest; a URL with a space, control character,
+  backslash, percent-encoded host or anything `urlsplit` would rebuild differently stays
+  hidden whole. Scope members (`scope`, `scopes`, `permissions`, `audience`, …) and
+  identity members (`role_arn`, `client_id`, `region`, `policy`, …) are shown when their
+  value is a short token-shaped string, and a `policy` document is shown member by member.
+  A member whose own name is a credential (`client_secret`, `access_token`) stays hidden.
+
+### Added
+- **A summary after the arguments, right above `Approve? [y/N]`** (994261aba3a0e4ee): the
+  tool, the arguments' line count, top-level key count and SHA-256 prefix, and up to 20
+  top-level keys with their values (nested keys never appear there), each line cut at 160
+  columns. Above 200 lines it opens with a warning. The arguments above it are still shown
+  whole.
+- **`scoped-mcp-approve --pager`** shows the whole rendering in `less` before the prompt,
+  with `LESSSECURE=1` (no shell escape, editor or log file) and a fixed environment.
+
+### Tests
+- The audit log's plain separated-suffix rule (`ssh_KeY`, `db_PaSS`, `x_AuTh`) is decided
+  by its own rows (8dcc5d09f0d21d63).
+- influxdb `delete_points`: the request's `org`/`bucket` params and exact JSON body,
+  `_measurement` predicate included (531f04ce8feab077).
+- `build_server` logs `argument_filter_field_matches_no_parameter` for a filter field no
+  tool has (a1af01f4c5644e50), and stamps a cleanly started module with its manifest key,
+  end to end through an `mcp_proxy` before-hook (87de313d063730da).
+
 ## [1.29.0] — 2026-12-28
 
 Fixes left open when the 1.23.0-1.28.0 hardening series closed: the secrets-file parse

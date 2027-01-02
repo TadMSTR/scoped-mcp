@@ -996,7 +996,7 @@ guarantees. All are off by default; enable per-agent in the manifest:
   signed by an approver key the agent cannot read and verified against the public
   key named in the manifest. The operator signs with **`scoped-mcp-approve <id>`**
   in a terminal: it recomputes the argument hash from the stored arguments,
-  shows them untruncated, unredacted except values under credential names (narrower than the audit log's list, so identifiers such as `public_key` and `session` are shown; a value is hidden by its name only, never its content), and terminal-escaped, and asks `y/N`. Under `enforce`,
+  shows them untruncated, unredacted except values under credential names (narrower than the audit log's list, so identifiers such as `public_key` and `session` are shown; a value is hidden by its name only, never its content; a toggle literal such as `'1'`, `'off'` or `''` is shown under any name, and inside a credential-named block a URL's scheme, host and path, its scopes, a role ARN and a policy are shown, userinfo and query hidden), and terminal-escaped, then a short summary (tool, size, digest, top-level values) as the last thing above the prompt, and asks `y/N`. `--pager` shows a long request in `less` first. Under `enforce`,
   `scoped_mcp_hitl_confirm` and `POST /hitl/approve` are not registered and
   `scoped-mcp hitl approve` refuses. `observe` verifies and logs but still
   accepts, for rollout; `off` is the default and today's behaviour. See

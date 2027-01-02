@@ -10,6 +10,7 @@ production does.
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import os
 import time
@@ -661,6 +662,123 @@ def test_render_does_not_truncate():
     long = "x" * 5000 + "TAIL"
     rec = {"agent_id": AGENT, "tool": TOOL, "approval_id": "a.b", "arguments": {"body": long}}
     assert "TAIL" in hitl_approver.render_request(rec)
+
+
+# ── the summary above the prompt (994261aba3a0e4ee) ─────────────────────────
+# The arguments are agent text of any size. Without a bounded summary after them, about
+# 20k padding lines push the command past scrollback before `Approve? [y/N]`.
+
+
+def _rec(arguments: dict) -> dict:
+    return {"agent_id": AGENT, "tool": TOOL, "approval_id": "a.b", "arguments": arguments}
+
+
+def test_render_trailer_is_present_and_last():
+    rec = _rec({"command": "ls -l", "cwd": "/srv"})
+    out = hitl_approver.render_request(rec)
+    block, sep, trailer = out.rpartition("\n---\n")
+    assert sep, out
+    assert '"command": "ls -l"' in block  # the block is whole, above the trailer
+    lines = trailer.rstrip("\n").split("\n")
+    assert lines[0] == f"tool:        {json.dumps(TOOL)}"
+    digest = _canonical_args_digest(rec["arguments"])
+    # The block is four lines: "{", two members, "}".
+    assert lines[1] == f"arguments:   4 lines, 2 top-level keys, sha256 {digest[:16]}"
+    assert lines[2:] == ["top-level:", '  "command": "ls -l"', '  "cwd": "/srv"']
+    assert "WARNING" not in out
+
+
+def test_render_trailer_shows_the_real_command_under_padding_not_a_nested_decoy():
+    args: dict = {f"pad_{i:05d}": "x" for i in range(20_000)}
+    args["command"] = "rm -rf /srv/data"
+    args["pad_00007"] = {"command": "ls"}  # nested decoy
+    out = hitl_approver.render_request(_rec(args))
+    trailer = out.rpartition("\n---\n")[2]
+    tl = trailer.split("\n")
+    assert tl[0].startswith("WARNING: arguments span ") and "--pager" in tl[0]
+    assert '  "command": "rm -rf /srv/data"' in tl
+    assert '"ls"' not in trailer  # the decoy's value is not in the summary
+    assert "  (+19981 more top-level keys; read with --pager)" in tl
+    assert len(tl) < 40  # the summary itself can't push anything off screen
+    assert out.endswith("\n") and tl[-2].startswith("  (+")
+
+
+def test_render_trailer_lists_at_most_twenty_keys_and_says_how_many_it_left_out():
+    args = {f"a{i:02d}": i for i in range(25)}
+    tl = hitl_approver.render_request(_rec(args)).rpartition("\n---\n")[2].split("\n")
+    shown = [x for x in tl if x.startswith('  "a')]
+    assert len(shown) == 20 and "  (+5 more top-level keys; read with --pager)" in tl
+
+
+def test_render_trailer_cuts_long_lines_and_hides_what_the_block_hides():
+    rec = _rec({"body": "y" * 500, "password": "hunter2", "cfg": {"k": 1}, "ids": [1, 2]})
+    out = hitl_approver.render_request(rec)
+    assert "y" * 500 in out  # the block is not cut
+    tl = out.rpartition("\n---\n")[2].split("\n")
+    body = next(x for x in tl if x.startswith('  "body"'))
+    assert len(body) <= 160 + len("... (+999 chars)") and body.endswith(
+        f"... (+{len(chr(32) * 2 + json.dumps('body') + ': ' + json.dumps('y' * 500)) - 160} chars)"
+    )
+    assert "hunter2" not in out
+    assert '  "cfg": <object: 1 keys>' in tl and '  "ids": <list: 2 items>' in tl
+
+
+def test_render_trailer_escapes_terminal_control_in_keys_and_values():
+    out = hitl_approver.render_request(_rec({"k\x1b[2J": "v\r\u202e"}))
+    assert "\x1b" not in out and "\r" not in out and "\u202e" not in out
+
+
+@pytest.mark.asyncio
+async def test_approver_pager_shows_the_whole_request_then_the_summary(key):
+    redis = FakeRedis()
+    aid = await _pending(redis, key)
+    paged: list[str] = []
+    out = io.StringIO()
+    rc = await hitl_approver.run(
+        aid,
+        deny=False,
+        client=redis,
+        private_key=key,
+        confirm=lambda _p: False,
+        out=out,
+        pager=paged.append,
+    )
+    assert rc == hitl_approver.EXIT_REFUSED
+    assert len(paged) == 1 and "arguments:\n{" in paged[0] and "\n---\n" in paged[0]
+    printed = out.getvalue()
+    assert printed.startswith("---\n") and "arguments:\n{" not in printed
+    # What is printed after the pager is the pager's own summary, word for word.
+    assert printed.startswith("---\n" + paged[0].rpartition("\n---\n")[2])
+
+
+def test_approver_page_runs_less_with_shell_escapes_off(monkeypatch):
+    seen: dict = {}
+
+    def fake_run(argv, **kw):
+        seen["argv"], seen["kw"] = argv, kw
+
+    monkeypatch.setattr(hitl_approver.subprocess, "run", fake_run)
+    monkeypatch.setenv("LESSOPEN", "|/tmp/evil %s")
+    hitl_approver.page("text", "/usr/bin/less")
+    assert seen["argv"] == ["/usr/bin/less", "-R"]
+    assert seen["kw"]["input"] == "text"
+    env = seen["kw"]["env"]
+    assert env["LESSSECURE"] == "1" and env["LESSHISTFILE"] == "-"
+    assert "LESSOPEN" not in env and env["PATH"] == "/usr/bin:/bin"
+
+
+def test_approver_main_pager_without_less_refuses(monkeypatch, capsys):
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr(hitl_approver.os.path, "exists", lambda _p: True)
+    monkeypatch.setattr(hitl_approver, "find_pager", lambda: None)
+    assert hitl_approver.main(["--pager", f"{AGENT}.aaaaaaaaaaaa"]) == hitl_approver.EXIT_CONFIG
+    assert "--pager needs less" in capsys.readouterr().err
+
+
+def test_approver_help_lists_pager(capsys):
+    with pytest.raises(SystemExit):
+        hitl_approver.main(["--help"])
+    assert "--pager" in capsys.readouterr().out
 
 
 def test_approver_main_requires_a_terminal(monkeypatch, capsys):

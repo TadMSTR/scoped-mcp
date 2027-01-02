@@ -710,3 +710,128 @@ def test_shutdown_failure_logs_the_error_class_only(
     failed = [e for e in logs if e["event"] == "module_shutdown_error"]
     assert failed and failed[0]["error"] == "RuntimeError"
     assert _SHUTDOWN_SENTINEL not in json.dumps(logs, default=str)
+
+
+# ── build_server wiring no other test decides ────────────────────────────────
+
+
+def test_build_server_warns_for_an_argument_filter_field_no_tool_has(
+    agent_ctx: AgentContext,
+) -> None:
+    """a1af01f4c5644e50: build_server must call warn_unmatched_fields on the middleware it
+    is given. test_filter_decode_hardening calls that method directly, so deleting the loop
+    in build_server left every test green. A rule whose field names no parameter then never
+    fires, and nobody is told at startup."""
+    mw = ArgumentFilterMiddleware(
+        rules=[
+            {"name": "typo", "pattern": "DROP", "fields": ["bodyy"], "action": "block"},
+            {"name": "fine", "pattern": "DROP", "fields": ["body"], "action": "block"},
+        ],
+        agent_id=agent_ctx.agent_id,
+    )
+    with structlog.testing.capture_logs() as logs:
+        _build(agent_ctx, _manifest("write"), middleware=[mw])
+    warned = [r for r in logs if r["event"] == "argument_filter_field_matches_no_parameter"]
+    assert [(r["filter_name"], r["field"]) for r in warned] == [("typo", "bodyy")]
+
+
+class _KeyedModule(_WiringModule):
+    name = "keyed"
+    _manifest_key = ""
+    built: ClassVar[list[Any]] = []
+
+    def __init__(self, agent_ctx: Any, credentials: dict, config: dict) -> None:
+        super().__init__(agent_ctx, credentials, config)
+        _KeyedModule.built.append(self)
+
+
+def test_a_cleanly_started_module_carries_its_manifest_key(agent_ctx: AgentContext) -> None:
+    """87de313d063730da: only the retry path's stamp was tested. Without the startup
+    stamp, every cleanly started mcp_proxy keeps _manifest_key == "" and never runs its
+    before-hooks, so the agent-bus signing hook never fires."""
+    _KeyedModule.built.clear()
+    manifest = Manifest.model_validate(
+        {"agent_type": "research", "modules": {"bus": {"type": "keyed", "config": {}}}}
+    )
+    with patch(
+        "scoped_mcp.registry._discover_module_classes",
+        return_value=({"keyed": _KeyedModule}, {}),
+    ):
+        build_server(agent_ctx, manifest)
+    assert len(_KeyedModule.built) == 1
+    assert _KeyedModule.built[0]._manifest_key == "bus"
+
+
+def test_a_started_mcp_proxy_runs_the_before_hook_for_its_manifest_key(
+    agent_ctx: AgentContext,
+) -> None:
+    """87de313d063730da, end to end: a real mcp_proxy built by build_server, a before-hook
+    registered for its manifest key, one call through the server. The hook must run and
+    its rewrite must reach the upstream."""
+    from dataclasses import dataclass
+    from unittest.mock import AsyncMock
+
+    from mcp.types import Tool
+
+    from scoped_mcp.hooks import clear_hooks, register_before
+
+    @dataclass
+    class _Result:
+        data: object
+        content: list
+        structured_content: object = None
+        meta: object = None
+        is_error: bool = False
+
+    seen: list[dict] = []
+
+    async def sign(kwargs: dict) -> dict:
+        seen.append(dict(kwargs))
+        return {**kwargs, "signature": "signed-by-hook"}
+
+    manifest = Manifest.model_validate(
+        {
+            "agent_type": "research",
+            "modules": {"bus": {"type": "mcp_proxy", "config": {"url": "http://127.0.0.1:9/mcp"}}},
+        }
+    )
+    # The local-dependency gate would wait for 127.0.0.1:9 to answer; it is not what this
+    # test is about.
+    with (
+        patch("scoped_mcp.modules.mcp_proxy.Client") as client_cls,
+        patch("scoped_mcp.registry._gate_local_dependency"),
+    ):
+        upstream = AsyncMock()
+        upstream.__aenter__ = AsyncMock(return_value=upstream)
+        upstream.__aexit__ = AsyncMock(return_value=None)
+        upstream.list_tools = AsyncMock(
+            return_value=[
+                Tool(
+                    name="log_event",
+                    description="",
+                    inputSchema={"type": "object", "properties": {"summary": {"type": "string"}}},
+                )
+            ]
+        )
+        upstream.call_tool = AsyncMock(return_value=_Result(data={"ok": True}, content=[]))
+        client_cls.return_value = upstream
+        server = build_server(agent_ctx, manifest)
+
+        clear_hooks()
+        register_before("bus", "log_event", sign)
+        try:
+
+            async def _call() -> None:
+                async with Client(server) as client:
+                    await client.call_tool("bus_log_event", {"summary": "hello"})
+
+            asyncio.run(_call())
+        finally:
+            clear_hooks()
+
+    assert seen == [{"summary": "hello"}]
+    sent = upstream.call_tool.await_args
+    assert sent is not None
+    assert "signed-by-hook" in json.dumps(sent.args, default=str) + json.dumps(
+        sent.kwargs, default=str
+    )

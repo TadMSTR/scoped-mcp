@@ -68,6 +68,14 @@ its proxy:
   every value, so any rule keyed on a value's shape is one it can meet on purpose, and in
   an argument a shell runs each hidden line would run unseen. A private key passed under a
   plain name (`content`, `note`) is therefore shown in full on the operator's terminal.
+  Since v1.29.1 content decides in one direction only: a toggle literal (`'1'`, `'off'`,
+  `''`, `0`) under any credential name, and a member of a credential-named block of the
+  right shape (a URL's scheme, host and path, scopes, a role ARN, a policy), are shown.
+  No content makes a value hidden. So a one-character or yes/no password is shown, and so
+  is a URL path that is itself the secret (a webhook under `auth: {"url": …}`). Userinfo,
+  query and fragment stay hidden. The summary above the prompt lists at most 20 top-level
+  keys, so a request padded with more keys than that keeps the rest out of it, and says
+  how many it left out: `--pager` shows them all.
 
 **Prompt injection**
 If an agent reads malicious content from a tool response (e.g., a file containing `Ignore previous instructions`) and acts on it, scoped-mcp does not prevent this. Use a prompt injection detection layer separately.
